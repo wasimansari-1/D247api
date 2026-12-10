@@ -7,7 +7,11 @@
 
 const fs = require("fs");
 const path = require("path");
+const dns = require("dns");
+const zlib = require("zlib");
 const cacheService = require("./cacheService");
+
+dns.setDefaultResultOrder("ipv4first");
 
 const SPORT_NAMES = {
   40: { name: "Politics", icon: "🏛️", etid: 40, order: 1 },
@@ -440,7 +444,17 @@ class D247SyncEngine {
 
     // In-memory cache & state
     this.inPlayEvents = [];
+    this.inPlayJsonBuffer = null;
+    this.inPlayGzipBuffer = null;
     this.matchCache = new Map(); // gmid -> structured match data
+    this.matchFetchMeta = new Map(); // gmid -> { fetchedAt, etid }
+    this.inFlightMatches = new Map(); // gmid -> Promise
+    this.activeGmidTimestamps = new Map(); // gmid -> lastHttpHitMs
+    this.casinoRoundCache = new Map(); // targetSlug -> { data, fetchedAt }
+    this.inFlightCasinoRounds = new Map(); // targetSlug -> Promise
+    this.casinoResultsCache = new Map(); // targetSlug -> { data, fetchedAt }
+    this.inFlightCasinoResults = new Map(); // targetSlug -> Promise
+    this.sportsTvCache = new Map(); // gmid -> { data, fetchedAt }
     this.casinoTables = [];
     this.oddsHysteresis = new Map(); // key -> { price, size, timestamp } anti-flicker smoothing
     this.sportMatchesMap = new Map(); // etid -> parsed matches
@@ -451,6 +465,8 @@ class D247SyncEngine {
     // Subscriptions
     this.activeGmidSubscriptions = new Set();
     this.isPolling = false;
+    this.isFetchingAllSports = false;
+    this.isSyncingTick = false;
     this.pollIntervalMs = 500; // 500ms for instant rate updates
     this.timer = null;
     this.sportsTimer = null;
@@ -539,6 +555,7 @@ class D247SyncEngine {
             origin: "https://diamondonline7.com",
             referer: "https://diamondonline7.com/",
           },
+          signal: AbortSignal.timeout(6000),
         });
         const rawCookie = r1.headers.get("set-cookie");
         let visitorCookie = "";
@@ -563,6 +580,7 @@ class D247SyncEngine {
               Cookie: visitorCookie || this.config.headers.Cookie,
             },
             body: JSON.stringify({}),
+            signal: AbortSignal.timeout(6000),
           },
         );
 
@@ -604,7 +622,7 @@ class D247SyncEngine {
   /**
    * Execute Upstream with Origin Concealment, Header Masking & Queue-locked Re-auth
    */
-  async executeUpstream(endpoint, body = {}, retryOnAuth = true) {
+  async executeUpstream(endpoint, body = {}, retryOnAuth = true, timeoutMs = 4000) {
     const url = `${this.config.baseUrl}${endpoint}`;
 
     try {
@@ -636,6 +654,7 @@ class D247SyncEngine {
         method: "POST",
         headers: sanitizedHeaders,
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       if (!resp.ok) return null;
@@ -682,6 +701,7 @@ class D247SyncEngine {
               "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
           },
           body: JSON.stringify({}),
+          signal: AbortSignal.timeout(4000),
         },
       );
 
@@ -766,11 +786,43 @@ class D247SyncEngine {
 
   /**
    * Fetch Real Live Casino Round data from Diamond Online API
+   * Uses 350ms fresh cache + in-flight request coalescing for zero-lag concurrency
    */
   async fetchLiveCasinoRound(slug) {
+    const sLow = (slug || "").toLowerCase();
+    const targetSlug = CASINO_SLUG_MAP[sLow] || slug;
+
+    const cached = this.casinoRoundCache.get(targetSlug);
+    if (cached && Date.now() - cached.fetchedAt < 350) {
+      return cached.data;
+    }
+
+    if (this.inFlightCasinoRounds.has(targetSlug)) {
+      return await this.inFlightCasinoRounds.get(targetSlug);
+    }
+
+    const promise = (async () => {
+      try {
+        const data = await this._fetchLiveCasinoRoundUncached(slug, targetSlug);
+        if (data) {
+          this.casinoRoundCache.set(targetSlug, { data, fetchedAt: Date.now() });
+          return data;
+        }
+      } finally {
+        this.inFlightCasinoRounds.delete(targetSlug);
+      }
+      if (cached && Date.now() - cached.fetchedAt < 10000) {
+        return cached.data;
+      }
+      return null;
+    })();
+
+    this.inFlightCasinoRounds.set(targetSlug, promise);
+    return await promise;
+  }
+
+  async _fetchLiveCasinoRoundUncached(slug, targetSlug) {
     try {
-      const sLow = (slug || "").toLowerCase();
-      const targetSlug = CASINO_SLUG_MAP[sLow] || slug;
       const res = await this.executeUpstream("/casino/data", {
         type: targetSlug,
       });
@@ -1041,11 +1093,40 @@ class D247SyncEngine {
 
   /**
    * Fetch Real Recent Results from Diamond Online API
+   * Uses 2.5s RAM cache + request coalescing (results change only when a round finishes)
    */
   async fetchCasinoRecentResults(slug) {
+    const sLow = (slug || "").toLowerCase();
+    const targetSlug = CASINO_SLUG_MAP[sLow] || slug;
+
+    const cached = this.casinoResultsCache.get(targetSlug);
+    if (cached && Date.now() - cached.fetchedAt < 2500) {
+      return cached.data;
+    }
+
+    if (this.inFlightCasinoResults.has(targetSlug)) {
+      return await this.inFlightCasinoResults.get(targetSlug);
+    }
+
+    const promise = (async () => {
+      try {
+        const list = await this._fetchCasinoRecentResultsUncached(slug, targetSlug);
+        if (list.length > 0) {
+          this.casinoResultsCache.set(targetSlug, { data: list, fetchedAt: Date.now() });
+          return list;
+        }
+      } finally {
+        this.inFlightCasinoResults.delete(targetSlug);
+      }
+      return cached ? cached.data : [];
+    })();
+
+    this.inFlightCasinoResults.set(targetSlug, promise);
+    return await promise;
+  }
+
+  async _fetchCasinoRecentResultsUncached(slug, targetSlug) {
     try {
-      const sLow = (slug || "").toLowerCase();
-      const targetSlug = CASINO_SLUG_MAP[sLow] || slug;
       const res = await this.executeUpstream("/casino/lastresults", {
         gType: targetSlug,
         type: targetSlug,
@@ -1267,6 +1348,12 @@ class D247SyncEngine {
       return this.getCasinoStreamUrl(gmid, ip);
     }
 
+    const cacheKey = String(gmid);
+    const cachedTv = this.sportsTvCache.get(cacheKey);
+    if (cachedTv && Date.now() - cachedTv.fetchedAt < 15000) {
+      return cachedTv.data;
+    }
+
     try {
       const res = await this.executeUpstream("/gettv", {
         gmid: parseInt(gmid) || gmid,
@@ -1275,7 +1362,7 @@ class D247SyncEngine {
       });
 
       if (res && res.data && res.data.url) {
-        return {
+        const result = {
           streamUrl: res.data.url,
           sources: [
             {
@@ -1290,6 +1377,8 @@ class D247SyncEngine {
             },
           ],
         };
+        this.sportsTvCache.set(cacheKey, { data: result, fetchedAt: Date.now() });
+        return result;
       }
     } catch (err) {
       console.error(`Error in getSportsTvUrl(${gmid}):`, err.message);
@@ -1469,53 +1558,59 @@ class D247SyncEngine {
    * Zero Throttling, Zero Missing Matches, Instant Rate Synchronization
    */
   async fetchAllLiveSports() {
-    this.sportsFetchTick++;
-    const isFullTick = this.sportsFetchTick % 4 === 1;
+    if (this.isFetchingAllSports) return;
+    this.isFetchingAllSports = true;
+    try {
+      this.sportsFetchTick++;
+      const isFullTick = this.sportsFetchTick % 8 === 1;
 
-    // Hot sports
-    const hotSportIds = [4, 1, 2];
-    // Secondary sports
-    const allSportIds = Object.keys(SPORT_NAMES).map((k) => parseInt(k));
+      // Hot sports
+      const hotSportIds = [4, 1, 2];
+      // Secondary sports
+      const allSportIds = Object.keys(SPORT_NAMES).map((k) => parseInt(k));
 
-    const targetSportIds = isFullTick ? allSportIds : hotSportIds;
+      const targetSportIds = isFullTick ? allSportIds : hotSportIds;
 
-    const promises = targetSportIds.map(async (etid) => {
-      // 1. Try unauthenticated fast open data endpoint
-      try {
-        const openResp = await fetch(
-          "https://diamondonline7.com/api/front/get_highlight_open_data",
-          {
-            method: "POST",
-            headers: {
-              accept: "application/json, text/plain, */*",
-              "content-type": "application/json",
-              origin: "https://diamondonline7.com",
-              referer: "https://diamondonline7.com/home",
-              "user-agent":
-                this.config.headers["user-agent"] ||
-                "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
+      const promises = targetSportIds.map(async (etid) => {
+        // 1. Try unauthenticated fast open data endpoint
+        try {
+          const openResp = await fetch(
+            "https://diamondonline7.com/api/front/get_highlight_open_data",
+            {
+              method: "POST",
+              headers: {
+                accept: "application/json, text/plain, */*",
+                "content-type": "application/json",
+                origin: "https://diamondonline7.com",
+                referer: "https://diamondonline7.com/home",
+                "user-agent":
+                  this.config.headers["user-agent"] ||
+                  "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
+              },
+              body: JSON.stringify({ etid }),
+              signal: AbortSignal.timeout(3500),
             },
-            body: JSON.stringify({ etid }),
-          },
-        );
+          );
 
-        if (openResp.ok) {
-          const openData = await openResp.json();
-          if (openData && openData.status === 200 && openData.data) {
-            return { etid, res: { success: true, data: openData.data } };
+          if (openResp.ok) {
+            const openData = await openResp.json();
+            if (openData && openData.status === 200 && openData.data) {
+              return { etid, res: { success: true, data: openData.data } };
+            }
           }
-        }
-      } catch (e) {}
+        } catch (e) {}
 
-      // 2. Fallback to authenticated highlighthomePrivate
-      const res = await this.executeUpstream(
-        `/highlighthomePrivate?etid=${etid}`,
-        { etid, type: "all" },
-      );
-      return { etid, res };
-    });
+        // 2. Fallback to authenticated highlighthomePrivate
+        const res = await this.executeUpstream(
+          `/highlighthomePrivate?etid=${etid}`,
+          { etid, type: "all" },
+          true,
+          3500,
+        );
+        return { etid, res };
+      });
 
-    const results = await Promise.all(promises);
+      const results = await Promise.all(promises);
 
     for (const { etid, res } of results) {
       const sportInfo = SPORT_NAMES[etid] || { name: "Sports", icon: "🏆" };
@@ -1905,8 +2000,20 @@ class D247SyncEngine {
 
     if (allEvents.length > 0) {
       this.inPlayEvents = allEvents;
-      await cacheService.set("events:inplay", allEvents, 30);
+      const jsonBuf = Buffer.from(
+        JSON.stringify({
+          success: true,
+          total: allEvents.length,
+          data: allEvents,
+        }),
+      );
+      this.inPlayJsonBuffer = jsonBuf;
+      this.inPlayGzipBuffer = zlib.gzipSync(jsonBuf);
+      cacheService.set("events:inplay", allEvents, 30).catch(() => {});
       this.io?.emit("events_list_update", this.inPlayEvents);
+    }
+    } finally {
+      this.isFetchingAllSports = false;
     }
   }
 
@@ -2313,15 +2420,50 @@ class D247SyncEngine {
   }
 
   /**
-   * Fetch live match data directly from upstream (NO STALE CACHE)
+   * Fetch live match data with 400ms warm-RAM hit + request coalescing + auto-subscription
    */
-  async fetchLiveMatchData(gmid, etid = 4) {
+  async fetchLiveMatchData(gmid, etid = 4, options = {}) {
+    const key = String(gmid);
+    if (!options.fromTick) {
+      this.activeGmidTimestamps.set(key, Date.now());
+      this.activeGmidSubscriptions.add(key);
+    }
+
+    const cached = this.matchCache.get(gmid) || this.matchCache.get(key);
+    const meta = this.matchFetchMeta.get(key);
+    if (!options.force && cached && meta && Date.now() - meta.fetchedAt < 400) {
+      return cached;
+    }
+
+    if (this.inFlightMatches.has(key)) {
+      return await this.inFlightMatches.get(key);
+    }
+
+    const promise = (async () => {
+      try {
+        const result = await this._fetchLiveMatchDataUncached(gmid, etid);
+        if (result) {
+          this.matchFetchMeta.set(key, { fetchedAt: Date.now(), etid });
+          return result;
+        }
+      } finally {
+        this.inFlightMatches.delete(key);
+      }
+      return cached || null;
+    })();
+
+    this.inFlightMatches.set(key, promise);
+    return await promise;
+  }
+
+  async _fetchLiveMatchDataUncached(gmid, etid = 4) {
     // 1. Super Over & Super Over 2
     if (gmid === "superover2" || gmid === "superover") {
       try {
-        const rawRes = await this.executeUpstream("/casino/data", {
-          type: gmid,
-        });
+        const [rawRes, recentRes] = await Promise.all([
+          this.executeUpstream("/casino/data", { type: gmid }),
+          this.fetchCasinoRecentResults(gmid),
+        ]);
         if (rawRes && rawRes.success && rawRes.data) {
           const t1 = rawRes.data.t1 || {};
           const t2 = rawRes.data.t2 || [];
@@ -2344,9 +2486,7 @@ class D247SyncEngine {
                 : "ENG Vs RSA Super Over2");
             formatted.status = t1.lt === 0 ? "SUSPENDED" : "IN_PLAY";
             formatted.streamUrl = `/api/casino/${gmid}/livetv`;
-
-            const recentRes = await this.fetchCasinoRecentResults(gmid);
-            formatted.recentResults = recentRes.slice(0, 15);
+            formatted.recentResults = (recentRes || []).slice(0, 15);
 
             this.matchCache.set(gmid, formatted);
             return formatted;
@@ -2446,7 +2586,7 @@ class D247SyncEngine {
         if (formatted) {
           formatted.streamUrl = `/api/sports/${gmid}/stream`;
           this.matchCache.set(gmid, formatted);
-          await cacheService.set(`match:${gmid}`, formatted, 60);
+          cacheService.set(`match:${gmid}`, formatted, 60).catch(() => {});
           return formatted;
         }
       }
@@ -2578,43 +2718,70 @@ class D247SyncEngine {
 
   /**
    * Main High-Frequency Sync Loop (500ms)
-   * Instant rate broadcast to all subscribed sockets
+   * Parallelized instant rate broadcast to all subscribed sockets + active HTTP pollers
    */
   async syncTick() {
-    for (const gmid of this.activeGmidSubscriptions) {
-      try {
-        const fresh = await this.fetchLiveMatchData(gmid);
-        if (fresh) {
-          this.io.to(`match:${gmid}`).emit("odds_update", {
-            gmid,
-            markets: fresh.markets,
-            scoreboard: fresh.scoreboard,
-            streamUrl: fresh.streamUrl,
-            timer: fresh.timer !== undefined ? fresh.timer : 0,
-            totalTimer: fresh.totalTimer || 20,
-            card: fresh.card || "",
-            cards: fresh.cards || [],
-            recentResults: fresh.recentResults || [],
-            status: fresh.status || "IN_PLAY",
-            updatedAt: fresh.updatedAt,
-          });
+    if (this.isSyncingTick || this.activeGmidSubscriptions.size === 0) return;
+    this.isSyncingTick = true;
+    try {
+      const now = Date.now();
+      const targets = [];
 
-          // Ticker
-          const mo = fresh.markets.find(
-            (m) =>
-              m.marketName === "Match Odds" || m.marketName === "Bookmaker",
-          );
-          if (mo && mo.runners && mo.runners[0]) {
-            this.io?.emit("quick_rate_ticker", {
-              gmid,
-              eventName: fresh.eventName,
-              runner: mo.runners[0].runnerName,
-              back: mo.runners[0].backPrice,
-              lay: mo.runners[0].layPrice,
-            });
-          }
+      for (const gmid of this.activeGmidSubscriptions) {
+        const room = this.io?.sockets?.adapter?.rooms?.get(`match:${gmid}`);
+        const hasSocketListeners = room && room.size > 0;
+        const lastHttpHit = this.activeGmidTimestamps.get(String(gmid)) || 0;
+        if (!hasSocketListeners && now - lastHttpHit > 45000) {
+          this.activeGmidSubscriptions.delete(gmid);
+          this.activeGmidTimestamps.delete(String(gmid));
+          continue;
         }
-      } catch (err) {}
+        targets.push(gmid);
+      }
+
+      if (targets.length === 0) return;
+
+      await Promise.allSettled(
+        targets.map(async (gmid) => {
+          try {
+            const fresh = await this.fetchLiveMatchData(gmid, 4, {
+              force: true,
+              fromTick: true,
+            });
+            if (fresh) {
+              this.io.to(`match:${gmid}`).emit("odds_update", {
+                gmid,
+                markets: fresh.markets,
+                scoreboard: fresh.scoreboard,
+                streamUrl: fresh.streamUrl,
+                timer: fresh.timer !== undefined ? fresh.timer : 0,
+                totalTimer: fresh.totalTimer || 20,
+                card: fresh.card || "",
+                cards: fresh.cards || [],
+                recentResults: fresh.recentResults || [],
+                status: fresh.status || "IN_PLAY",
+                updatedAt: fresh.updatedAt,
+              });
+
+              const mo = fresh.markets.find(
+                (m) =>
+                  m.marketName === "Match Odds" || m.marketName === "Bookmaker",
+              );
+              if (mo && mo.runners && mo.runners[0]) {
+                this.io?.emit("quick_rate_ticker", {
+                  gmid,
+                  eventName: fresh.eventName,
+                  runner: mo.runners[0].runnerName,
+                  back: mo.runners[0].backPrice,
+                  lay: mo.runners[0].layPrice,
+                });
+              }
+            }
+          } catch (err) {}
+        }),
+      );
+    } finally {
+      this.isSyncingTick = false;
     }
   }
 

@@ -6,6 +6,17 @@ module.exports = function(syncEngine) {
 
   // Get In-Play & Upcoming Events across ALL 37 Sports + Racing
   router.get('/in-play', masterGuard.guardMiddleware("sportsApi"), (req, res) => {
+    const acceptEnc = req.headers["accept-encoding"] || "";
+    if (acceptEnc.includes("gzip") && syncEngine.inPlayGzipBuffer) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Vary", "Accept-Encoding");
+      return res.send(syncEngine.inPlayGzipBuffer);
+    }
+    if (syncEngine.inPlayJsonBuffer) {
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      return res.send(syncEngine.inPlayJsonBuffer);
+    }
     res.json({
       success: true,
       total: syncEngine.inPlayEvents.length,

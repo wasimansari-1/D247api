@@ -36,14 +36,25 @@ ufw --force enable
 
 echo "[6/6] Configuring Nginx reverse proxy for diamondapi.cc..."
 cat << 'EOF' > /etc/nginx/sites-available/diamondapi.cc
+upstream d247_backend {
+    server 127.0.0.1:5005;
+    keepalive 64;
+}
+
 server {
     listen 80;
     server_name diamondapi.cc www.diamondapi.cc;
 
     client_max_body_size 50M;
 
+    gzip on;
+    gzip_vary on;
+    gzip_min_length 256;
+    gzip_comp_level 5;
+    gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml;
+
     location / {
-        proxy_pass http://127.0.0.1:5005;
+        proxy_pass http://d247_backend;
         proxy_http_version 1.1;
 
         # WebSocket & Socket.IO Real-time streaming headers

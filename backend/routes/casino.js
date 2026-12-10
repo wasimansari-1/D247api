@@ -6,6 +6,8 @@ const masterGuard = require("../masterGuard");
 module.exports = function (syncEngine) {
   const router = express.Router();
   const imageCache = new Map();
+  const playerHtmlCache = new Map(); // targetSlug -> { html, cachedAt }
+  const PLAYER_HTML_TTL_MS = 5 * 60 * 1000;
 
   // Get strictly the Official Diamond Casino Tables
   router.get("/tables", masterGuard.guardMiddleware("casinoApi"), async (req, res) => {
@@ -166,6 +168,12 @@ module.exports = function (syncEngine) {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
 
     const targetSlug = syncEngine?.constructor?.CASINO_SLUG_MAP?.[slug.toLowerCase()] || slug;
+
+    const cachedPlayer = playerHtmlCache.get(targetSlug);
+    if (cachedPlayer && Date.now() - cachedPlayer.cachedAt < PLAYER_HTML_TTL_MS) {
+      return res.send(cachedPlayer.html);
+    }
+
     let streamData = null;
     try {
       streamData = await syncEngine.getCasinoStreamUrl(targetSlug, clientIp);
@@ -181,7 +189,8 @@ module.exports = function (syncEngine) {
             req.headers["user-agent"] ||
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
           Referer: "https://diamondonline7.com/"
-        }
+        },
+        signal: AbortSignal.timeout(4000),
       });
 
       if (relayRes.ok) {
@@ -251,6 +260,7 @@ module.exports = function (syncEngine) {
             </script>
           `;
           html = html.replace("<head>", `<head>${customHead}`);
+          playerHtmlCache.set(targetSlug, { html, cachedAt: Date.now() });
           return res.send(html);
         }
       }

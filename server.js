@@ -3,6 +3,9 @@
  * Express REST APIs + Socket.IO Zero-Latency Streaming Server
  */
 
+const dns = require("dns");
+dns.setDefaultResultOrder("ipv4first");
+
 const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
@@ -20,6 +23,11 @@ const masterRoutes = require("./backend/routes/master");
 
 const app = express();
 const server = http.createServer(app);
+server.keepAliveTimeout = 65000;
+server.headersTimeout = 66000;
+
+const streamAssetCache = new Map(); // assetKey -> { buf, contentType, cachedAt }
+const STREAM_ASSET_TTL_MS = 10 * 60 * 1000;
 
 // Enable CORS & JSON parsing
 app.use(cors());
@@ -131,6 +139,7 @@ app.get(
         `https://stream.trubets365.com/api/relay/route/${encodeURIComponent(wsid)}`,
         {
           headers: { Accept: "application/json" },
+          signal: AbortSignal.timeout(2500),
         },
       );
       if (upRes.ok) {
@@ -165,12 +174,22 @@ app.get(
 app.use("/stream-assets", masterGuard.guardMiddleware("tvStream"), async (req, res) => {
   try {
     const assetPath = req.path.replace(/^\/stream-assets/, "");
-    const upstreamUrl = `https://stream.trubets365.com/stream-assets${assetPath}${req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : ""}`;
+    const cacheKey = `${assetPath}${req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : ""}`;
+    const cached = streamAssetCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < STREAM_ASSET_TTL_MS) {
+      res.setHeader("content-type", cached.contentType);
+      res.setHeader("access-control-allow-origin", "*");
+      res.setHeader("Cache-Control", "public, max-age=600");
+      return res.send(cached.buf);
+    }
+
+    const upstreamUrl = `https://stream.trubets365.com/stream-assets${cacheKey}`;
     const proxyRes = await fetch(upstreamUrl, {
       headers: {
         "User-Agent": req.headers["user-agent"] || "Mozilla/5.0",
         Referer: "https://diamondonline7.com/",
       },
+      signal: AbortSignal.timeout(4000),
     });
     if (!proxyRes.ok) return res.status(proxyRes.status).end();
     
@@ -179,16 +198,22 @@ app.use("/stream-assets", masterGuard.guardMiddleware("tvStream"), async (req, r
       let code = await proxyRes.text();
       code = code.replace(/gameType:\s*["']lucky7["']/gi, 'gameType:(window.__STREAM_PLAYER_OVERRIDE_GAMETYPE__||"lucky7")');
       code = code.replace(/return\s+s\|\|a\.searchParams\.get\("gameType"\)\|\|m\|\|t\.gameType\|\|""/g, 'return (window.__STREAM_PLAYER_OVERRIDE_GAMETYPE__||s||a.searchParams.get("gameType")||m||t.gameType||"")');
-      res.setHeader("content-type", "application/javascript; charset=utf-8");
+      const buf = Buffer.from(code, "utf8");
+      const contentType = "application/javascript; charset=utf-8";
+      streamAssetCache.set(cacheKey, { buf, contentType, cachedAt: Date.now() });
+      res.setHeader("content-type", contentType);
       res.setHeader("access-control-allow-origin", "*");
-      return res.send(code);
+      res.setHeader("Cache-Control", "public, max-age=600");
+      return res.send(buf);
     }
 
-    const contentType = proxyRes.headers.get("content-type");
-    if (contentType) res.setHeader("content-type", contentType);
+    const contentType = proxyRes.headers.get("content-type") || "application/octet-stream";
+    const buf = Buffer.from(await proxyRes.arrayBuffer());
+    streamAssetCache.set(cacheKey, { buf, contentType, cachedAt: Date.now() });
+    res.setHeader("content-type", contentType);
     res.setHeader("access-control-allow-origin", "*");
-    const buf = await proxyRes.arrayBuffer();
-    return res.send(Buffer.from(buf));
+    res.setHeader("Cache-Control", "public, max-age=600");
+    return res.send(buf);
   } catch (e) {
     return res.status(502).end();
   }
@@ -197,23 +222,39 @@ app.use("/stream-assets", masterGuard.guardMiddleware("tvStream"), async (req, r
 app.get(["/newplayer.min.js", "/player.bundle.js"], masterGuard.guardMiddleware("tvStream"), async (req, res) => {
   try {
     const filename = req.path.slice(1);
+    const cacheKey = `/${filename}${req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : ""}`;
+    const cached = streamAssetCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < STREAM_ASSET_TTL_MS) {
+      res.setHeader("content-type", cached.contentType);
+      res.setHeader("access-control-allow-origin", "*");
+      res.setHeader("Cache-Control", "public, max-age=600");
+      return res.send(cached.buf);
+    }
+
     const upstreamUrl = `https://stream.trubets365.com/stream-assets/${filename}${req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : ""}`;
-    const proxyRes = await fetch(upstreamUrl);
+    const proxyRes = await fetch(upstreamUrl, { signal: AbortSignal.timeout(4000) });
     if (!proxyRes.ok) return res.status(proxyRes.status).end();
 
     if (filename.includes("player.bundle.js")) {
       let code = await proxyRes.text();
       code = code.replace(/gameType:\s*["']lucky7["']/gi, 'gameType:(window.__STREAM_PLAYER_OVERRIDE_GAMETYPE__||"lucky7")');
       code = code.replace(/return\s+s\|\|a\.searchParams\.get\("gameType"\)\|\|m\|\|t\.gameType\|\|""/g, 'return (window.__STREAM_PLAYER_OVERRIDE_GAMETYPE__||s||a.searchParams.get("gameType")||m||t.gameType||"")');
-      res.setHeader("content-type", "application/javascript; charset=utf-8");
+      const buf = Buffer.from(code, "utf8");
+      const contentType = "application/javascript; charset=utf-8";
+      streamAssetCache.set(cacheKey, { buf, contentType, cachedAt: Date.now() });
+      res.setHeader("content-type", contentType);
       res.setHeader("access-control-allow-origin", "*");
-      return res.send(code);
+      res.setHeader("Cache-Control", "public, max-age=600");
+      return res.send(buf);
     }
 
-    res.setHeader("content-type", "application/javascript; charset=utf-8");
+    const contentType = "application/javascript; charset=utf-8";
+    const buf = Buffer.from(await proxyRes.arrayBuffer());
+    streamAssetCache.set(cacheKey, { buf, contentType, cachedAt: Date.now() });
+    res.setHeader("content-type", contentType);
     res.setHeader("access-control-allow-origin", "*");
-    const buf = await proxyRes.arrayBuffer();
-    return res.send(Buffer.from(buf));
+    res.setHeader("Cache-Control", "public, max-age=600");
+    return res.send(buf);
   } catch (e) {
     return res.status(502).end();
   }
