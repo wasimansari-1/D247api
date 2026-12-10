@@ -258,7 +258,8 @@ class MasterGuardEngine {
         ip === "127.0.0.1" ||
         ip === "::1" ||
         ip === "localhost" ||
-        ip === "72.61.172.110"
+        ip === "72.61.172.110" ||
+        ip === "200.97.185.98"
       ) {
         return { allowed: true, reason: "Local Server Safe Exemption", ip, domain };
       }

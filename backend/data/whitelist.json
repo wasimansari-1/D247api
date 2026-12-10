@@ -97,6 +97,16 @@
       "active": true,
       "note": "Production Hostinger VPS Server Host",
       "addedAt": "2026-11-25T01:00:00.000Z"
+    },
+    {
+      "id": "ip_default_4",
+      "ip": "200.97.185.98",
+      "casinoApi": true,
+      "sportsApi": true,
+      "tvStream": true,
+      "active": true,
+      "note": "New KVM4 Production Hostinger VPS (srv2261683)",
+      "addedAt": "2026-12-10T16:25:00.000Z"
     }
   ]
 }
