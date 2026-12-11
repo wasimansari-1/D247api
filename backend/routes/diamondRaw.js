@@ -410,14 +410,11 @@ module.exports = function (syncEngine) {
             mid: String(mid),
             gtype: s,
             dtype: dt,
-          });
+          }, false, 2000);
           const norm = normalizePopup(up?.data);
           if (norm?.t1?.rid) return norm;
         }
       }
-      const fallback = await syncEngine.fetchCasinoRoundDetail(targetSlug, mid);
-      const normFb = normalizePopup(fallback ? { t1: fallback } : null);
-      if (normFb?.t1?.rid) return normFb;
 
       // Fallback from cached lastresults / table metadata so clicking recent result always opens modal cleanly
       const lrCached = ramCache.get(`lastresults:${targetSlug}`)?.data;
@@ -529,11 +526,11 @@ module.exports = function (syncEngine) {
   router.all("/worlisectiondata", masterGuard.guardMiddleware("casinoApi"), async (req, res) => {
     const body = req.body || {};
     const bodyStr = JSON.stringify(body);
-    const data = await cachedCoalesced(`proxy:/worlisectiondata:${bodyStr}`, 1000, async () => {
-      const up = await syncEngine.executeUpstream("/worlisectiondata", body);
+    const data = await cachedCoalesced(`proxy:/worlisectiondata:${bodyStr}`, 30000, async () => {
+      const up = await syncEngine.executeUpstream("/worlisectiondata", body, false, 2000);
       if (up?.data?.Table?.length) return up.data;
       if (String(body.gType || "").toLowerCase() === "worli3") {
-        const fb = await syncEngine.executeUpstream("/worlisectiondata", { ...body, gType: "worli" });
+        const fb = await syncEngine.executeUpstream("/worlisectiondata", { ...body, gType: "worli" }, false, 2000);
         if (fb?.data?.Table?.length) return fb.data;
         return { Table: [{ single: 9.5, multi: 9.5, msg: "" }] };
       }
