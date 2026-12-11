@@ -18,6 +18,7 @@ const sportsRoutes = require("./backend/routes/sports");
 const casinoRoutes = require("./backend/routes/casino");
 const configRoutes = require("./backend/routes/config");
 const docsRoutes = require("./backend/routes/docs");
+const diamondRawRoutes = require("./backend/routes/diamondRaw");
 const masterGuard = require("./backend/masterGuard");
 const masterRoutes = require("./backend/routes/master");
 
@@ -102,6 +103,7 @@ app.use("/api/sports", sportsRoutes(syncEngine));
 app.use("/api/casino", casinoRoutes(syncEngine));
 app.use("/api/config", configRoutes(syncEngine));
 app.use("/api/docs", docsRoutes(syncEngine));
+app.use("/api/d247", diamondRawRoutes(syncEngine));
 
 // Relay route lookup for trubets video player (fixes WebSocket resolution)
 app.get(
