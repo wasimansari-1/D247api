@@ -61,6 +61,10 @@ module.exports = function (syncEngine) {
   // 2. Highlight Home Raw ({ t1, t2 } with section/odds/sno/iplay/tv/f/bm/iscc)
   router.all(["/highlight/:etid", "/highlighthomePrivate"], masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     const etid = Number(req.params.etid ?? req.body?.etid ?? req.query?.etid ?? 4);
+    const warm = syncEngine.rawHighlightCache?.get(etid);
+    if (warm && Date.now() - warm.ts < 5000 && (warm.t1.length > 0 || warm.t2.length > 0)) {
+      return res.json({ success: true, data: { t1: warm.t1, t2: warm.t2 } });
+    }
     const data = await cachedCoalesced(`highlight:${etid}`, 1500, async () => {
       try {
         const openResp = await fetch("https://diamondonline7.com/api/front/get_highlight_open_data", {
@@ -87,13 +91,13 @@ module.exports = function (syncEngine) {
       } catch (e) {}
 
       const priv = await syncEngine.executeUpstream(`/highlighthomePrivate?etid=${etid}`, { etid, type: "all" });
-      if (priv?.data) {
+      if (priv?.data && ((priv.data.t1 && priv.data.t1.length) || (priv.data.t2 && priv.data.t2.length))) {
         return {
           t1: Array.isArray(priv.data.t1) ? priv.data.t1 : [],
           t2: Array.isArray(priv.data.t2) ? priv.data.t2 : [],
         };
       }
-      return { t1: [], t2: [] };
+      return null;
     });
 
     res.json({ success: true, data: data || { t1: [], t2: [] } });
@@ -143,12 +147,7 @@ module.exports = function (syncEngine) {
     const targetSlug = resolveSlug(rawType);
 
     const data = await cachedCoalesced(`casinoData:${targetSlug}`, 350, async () => {
-      let up = await syncEngine.executeUpstream(`/casino/data2?gType=${encodeURIComponent(targetSlug)}`, {
-        type: targetSlug,
-      });
-      if (!up || !up.data) {
-        up = await syncEngine.executeUpstream("/casino/data", { type: targetSlug });
-      }
+      const up = await syncEngine.executeUpstream("/casino/data", { type: targetSlug });
       if (!up || !up.data) return null;
 
       const d = up.data;
@@ -221,11 +220,8 @@ module.exports = function (syncEngine) {
     const targetSlug = resolveSlug(rawType);
 
     const data = await cachedCoalesced(`lastresults:${targetSlug}`, 2000, async () => {
-      let up = await syncEngine.executeUpstream("/casino/lastresults2", { gType: targetSlug, type: targetSlug, ismob: 1 });
-      if (!up || !up.data) {
-        up = await syncEngine.executeUpstream("/casino/lastresults", { gType: targetSlug, type: targetSlug, ismob: 1 });
-      }
-      return up?.data || { res: [], g: [] };
+      const up = await syncEngine.executeUpstream("/casino/lastresults", { gType: targetSlug, type: targetSlug, ismob: 1 });
+      return up?.data || null;
     });
 
     res.json({ success: true, data: data || { res: [], g: [] } });

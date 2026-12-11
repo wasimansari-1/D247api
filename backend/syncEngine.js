@@ -458,6 +458,7 @@ class D247SyncEngine {
     this.casinoTables = [];
     this.oddsHysteresis = new Map(); // key -> { price, size, timestamp } anti-flicker smoothing
     this.sportMatchesMap = new Map(); // etid -> parsed matches
+    this.rawHighlightCache = new Map(); // etid -> { t1, t2, ts }
     this.sportsTree = { t1: [], t2: [] };
     this.racingTree = { 10: [], 65: [] };
     this.sportsFetchTick = 0;
@@ -488,7 +489,7 @@ class D247SyncEngine {
     // Watchdog every 10 seconds
     setInterval(() => {
       const elapsed = Date.now() - this.lastSuccessfulSync;
-      if (elapsed > 20000 && !this.isLoggingIn) {
+      if (elapsed > 45000 && !this.isLoggingIn) {
         console.warn(
           `⚠️ Watchdog Warning: No upstream response for ${Math.round(elapsed / 1000)}s! Triggering emergency re-auth...`,
         );
@@ -555,7 +556,7 @@ class D247SyncEngine {
             origin: "https://diamondonline7.com",
             referer: "https://diamondonline7.com/",
           },
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(10000),
         });
         const rawCookie = r1.headers.get("set-cookie");
         let visitorCookie = "";
@@ -580,7 +581,7 @@ class D247SyncEngine {
               Cookie: visitorCookie || this.config.headers.Cookie,
             },
             body: JSON.stringify({}),
-            signal: AbortSignal.timeout(6000),
+            signal: AbortSignal.timeout(10000),
           },
         );
 
@@ -708,6 +709,7 @@ class D247SyncEngine {
       if (resp.ok) {
         const json = await resp.json();
         if (json && json.status === 200 && json.data) {
+          this.lastSuccessfulSync = Date.now();
           this.sportsTree = {
             t1: Array.isArray(json.data.t1) ? json.data.t1 : [],
             t2: Array.isArray(json.data.t2) ? json.data.t2 : [],
@@ -1571,7 +1573,7 @@ class D247SyncEngine {
 
       const targetSportIds = isFullTick ? allSportIds : hotSportIds;
 
-      const promises = targetSportIds.map(async (etid) => {
+      const fetchSingleSport = async (etid) => {
         // 1. Try unauthenticated fast open data endpoint
         try {
           const openResp = await fetch(
@@ -1588,29 +1590,51 @@ class D247SyncEngine {
                   "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
               },
               body: JSON.stringify({ etid }),
-              signal: AbortSignal.timeout(3500),
+              signal: AbortSignal.timeout(4000),
             },
           );
 
           if (openResp.ok) {
             const openData = await openResp.json();
             if (openData && openData.status === 200 && openData.data) {
+              this.lastSuccessfulSync = Date.now();
+              this.rawHighlightCache.set(etid, {
+                t1: Array.isArray(openData.data.t1) ? openData.data.t1 : [],
+                t2: Array.isArray(openData.data.t2) ? openData.data.t2 : [],
+                ts: Date.now(),
+              });
               return { etid, res: { success: true, data: openData.data } };
             }
           }
         } catch (e) {}
 
-        // 2. Fallback to authenticated highlighthomePrivate
-        const res = await this.executeUpstream(
-          `/highlighthomePrivate?etid=${etid}`,
-          { etid, type: "all" },
-          true,
-          3500,
-        );
-        return { etid, res };
-      });
+        // 2. Fallback to authenticated highlighthomePrivate only for priority sports
+        if ([4, 1, 2, 10, 65].includes(etid)) {
+          const res = await this.executeUpstream(
+            `/highlighthomePrivate?etid=${etid}`,
+            { etid, type: "all" },
+            false,
+            4000,
+          );
+          if (res?.success && res?.data) {
+            this.rawHighlightCache.set(etid, {
+              t1: Array.isArray(res.data.t1) ? res.data.t1 : [],
+              t2: Array.isArray(res.data.t2) ? res.data.t2 : [],
+              ts: Date.now(),
+            });
+          }
+          return { etid, res };
+        }
+        return { etid, res: null };
+      };
 
-      const results = await Promise.all(promises);
+      // Process in concurrency batches of 6 so upstream never throttles
+      const results = [];
+      for (let i = 0; i < targetSportIds.length; i += 6) {
+        const batch = targetSportIds.slice(i, i + 6);
+        const batchRes = await Promise.all(batch.map(fetchSingleSport));
+        results.push(...batchRes);
+      }
 
     for (const { etid, res } of results) {
       const sportInfo = SPORT_NAMES[etid] || { name: "Sports", icon: "🏆" };
