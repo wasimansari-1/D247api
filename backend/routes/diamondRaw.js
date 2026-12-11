@@ -8,8 +8,131 @@
 const express = require("express");
 const https = require("https");
 const axios = require("axios");
+const WebSocket = require("ws");
 const masterGuard = require("../masterGuard");
 const upstreamAgent = new https.Agent({ keepAlive: false, family: 4 });
+
+// Shared dimclscore Socket.IO client state for scard=1 (virtual/e-cricket & legacy)
+const dimclCache = new Map(); // `${providerId}:${eventId}` -> { summary, ts }
+const dimclSubs = new Map(); // `${providerId}:${eventId}` -> { eventId, providerId, lastAccess, waiters: [] }
+let dimclWs = null;
+let dimclConnected = false;
+let dimclPingTimer = null;
+
+function ensureDimclSocket() {
+  if (dimclWs && (dimclWs.readyState === WebSocket.OPEN || dimclWs.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  try {
+    dimclWs = new WebSocket("wss://dimclscore.external247services.com/socket.io/?EIO=4&transport=websocket");
+    dimclWs.on("open", () => {});
+    dimclWs.on("message", (raw) => {
+      const msg = String(raw || "");
+      if (msg.startsWith("0")) {
+        let pingMs = 25000;
+        try {
+          const hs = JSON.parse(msg.slice(1));
+          if (hs?.pingInterval) pingMs = hs.pingInterval;
+        } catch (e) {}
+        if (dimclPingTimer) clearInterval(dimclPingTimer);
+        dimclPingTimer = setInterval(() => {
+          try { if (dimclWs?.readyState === WebSocket.OPEN) dimclWs.send("3"); } catch (e) {}
+        }, pingMs);
+        try { dimclWs.send("40"); } catch (e) {}
+        return;
+      }
+      if (msg.startsWith("40")) {
+        dimclConnected = true;
+        for (const sub of dimclSubs.values()) {
+          try {
+            dimclWs.send("42" + JSON.stringify(["subscribe_event", { eventId: String(sub.eventId), providerId: String(sub.providerId) }]));
+          } catch (e) {}
+        }
+        return;
+      }
+      if (msg === "2") {
+        try { dimclWs.send("3"); } catch (e) {}
+        return;
+      }
+      if (msg.startsWith("42")) {
+        try {
+          const parsed = JSON.parse(msg.slice(2));
+          if (!Array.isArray(parsed)) return;
+          const [evName, payload] = parsed;
+          if ((evName === "summary_snapshot" || evName === "summary_update") && payload?.summary) {
+            const key = `${payload.providerId}:${payload.eventId}`;
+            const sum = payload.summary;
+            dimclCache.set(key, { summary: sum, ts: Date.now() });
+            const sub = dimclSubs.get(key);
+            if (sub && sub.waiters.length > 0) {
+              const ws = sub.waiters.splice(0, sub.waiters.length);
+              ws.forEach((fn) => fn(sum));
+            }
+          }
+        } catch (e) {}
+      }
+    });
+    const cleanup = () => {
+      dimclConnected = false;
+      if (dimclPingTimer) { clearInterval(dimclPingTimer); dimclPingTimer = null; }
+      dimclWs = null;
+    };
+    dimclWs.on("close", cleanup);
+    dimclWs.on("error", cleanup);
+  } catch (e) {}
+}
+
+async function getDimclScoreSnapshot(eventId, providerId = "7", timeoutMs = 2000) {
+  if (!eventId) return null;
+  const key = `${String(providerId)}:${String(eventId)}`;
+  const now = Date.now();
+  const cached = dimclCache.get(key);
+  let sub = dimclSubs.get(key);
+  if (!sub) {
+    sub = { eventId: String(eventId), providerId: String(providerId), lastAccess: now, waiters: [] };
+    dimclSubs.set(key, sub);
+  } else {
+    sub.lastAccess = now;
+  }
+
+  ensureDimclSocket();
+  if (dimclConnected && dimclWs?.readyState === WebSocket.OPEN) {
+    try {
+      dimclWs.send("42" + JSON.stringify(["subscribe_event", { eventId: String(eventId), providerId: String(providerId) }]));
+    } catch (e) {}
+  }
+
+  if (cached && now - cached.ts < 30000) {
+    return cached.summary;
+  }
+
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const idx = sub.waiters.indexOf(onData);
+      if (idx !== -1) sub.waiters.splice(idx, 1);
+      resolve(dimclCache.get(key)?.summary || null);
+    }, timeoutMs);
+    const onData = (sum) => {
+      clearTimeout(timer);
+      resolve(sum);
+    };
+    sub.waiters.push(onData);
+  });
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, sub] of dimclSubs.entries()) {
+    if (now - sub.lastAccess > 120000) {
+      if (dimclConnected && dimclWs?.readyState === WebSocket.OPEN) {
+        try {
+          dimclWs.send("42" + JSON.stringify(["unsubscribe_event", { eventId: sub.eventId, providerId: sub.providerId }]));
+        } catch (e) {}
+      }
+      dimclSubs.delete(key);
+    }
+  }
+}, 30000);
 
 module.exports = function (syncEngine) {
   const router = express.Router();
@@ -204,7 +327,7 @@ module.exports = function (syncEngine) {
     res.json({ success: true, data: data || (warm ? { t1: warm.t1, t2: warm.t2 } : { t1: [], t2: [] }) });
   });
 
-  // 3. Game Detail Private (instant local highlight/inPlay resolution first, upstream fallback if missing)
+  // 3. Game Detail Private (upstream first so scard/oldgmid/gtv are preserved; local highlight/inPlay fallback)
   router.all("/gamedetail", masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     const etid = req.body?.etid ?? req.query?.etid ?? 4;
     const gmid = req.body?.gmid ?? req.query?.gmid ?? "";
@@ -215,6 +338,28 @@ module.exports = function (syncEngine) {
     const fromHighlight = [...(hc?.t1 || []), ...(hc?.t2 || [])].find(
       (m) => String(m?.gmid) === strGmid
     );
+
+    const qs = gmid ? `?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}` : "";
+    const data = await cachedCoalesced(`gamedetail:${etid}:${gmid}`, 4000, async () => {
+      const up = await syncEngine.executeUpstream(`/gamedetailPrivate${qs}`, {
+        ...(req.body || {}),
+        etid: Number(etid) || etid,
+        gmid: Number(gmid) || gmid,
+      });
+      if (Array.isArray(up?.data) && up.data.length > 0) return up.data;
+      if (up?.data && !Array.isArray(up.data) && typeof up.data === "object" && up.data.gmid) return [up.data];
+      return null;
+    });
+
+    if (Array.isArray(data) && data.length > 0) {
+      const merged = data.map((row) => ({
+        ...fromHighlight,
+        ...row,
+        iscc: row.iscc ?? fromHighlight?.iscc ?? 0,
+      }));
+      return res.json({ success: true, data: merged });
+    }
+
     if (fromHighlight) {
       return res.json({ success: true, data: [fromHighlight] });
     }
@@ -242,18 +387,7 @@ module.exports = function (syncEngine) {
       });
     }
 
-    const qs = gmid ? `?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}` : "";
-    const data = await cachedCoalesced(`gamedetail:${etid}:${gmid}`, 5000, async () => {
-      const up = await syncEngine.executeUpstream(`/gamedetailPrivate${qs}`, {
-        ...(req.body || {}),
-        etid: Number(etid) || etid,
-        gmid: Number(gmid) || gmid,
-      });
-      if (Array.isArray(up?.data) && up.data.length > 0) return up.data;
-      if (up?.data && !Array.isArray(up.data) && typeof up.data === "object" && up.data.gmid) return [up.data];
-      return [];
-    });
-    res.json({ success: true, data: data || [] });
+    res.json({ success: true, data: [] });
   });
 
   // 4. Raw Game Data Private (0ms hot RAM live sync every 500ms)
@@ -584,48 +718,66 @@ module.exports = function (syncEngine) {
     const numEtid = Number(etid) || 4;
     const strGmid = String(gmid);
 
-    let scoreboard = syncEngine.matchCache?.get(strGmid)?.scoreboard || syncEngine.matchCache?.get(Number(gmid))?.scoreboard || null;
+    let scoreboard = null;
 
-    // Fast path: resolve scard immediately from highlight cache (< 1ms)
-    if (!scoreboard && strGmid !== "superover2" && strGmid !== "goal2") {
+    if (strGmid !== "superover2" && strGmid !== "goal2") {
       const hc = syncEngine.rawHighlightCache?.get(numEtid);
       const fromHc = [...(hc?.t1 || []), ...(hc?.t2 || [])].find(
         (m) => String(m?.gmid) === strGmid
       );
-      if (Number(fromHc?.scard || 0) > 0) {
-        scoreboard = {
-          gmid: strGmid,
-          scard: Number(fromHc.scard),
-          embedUrl: `https://dzfytm4o128av.cloudfront.net/embed/${strGmid}?theme=dark`,
-        };
-      }
-    }
 
-    if (!scoreboard) {
-      let scardVal = 0;
+      let gdRow = null;
       try {
-        const gd = await cachedCoalesced(`gamedetail:${numEtid}:${strGmid}`, 5000, async () => {
+        const gd = await cachedCoalesced(`gamedetail:${numEtid}:${strGmid}`, 4000, async () => {
           const up = await syncEngine.executeUpstream(`/gamedetailPrivate?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}`, {
             etid: numEtid,
             gmid: Number(gmid) || gmid,
           });
           return Array.isArray(up?.data) ? up.data : (up?.data ? [up.data] : []);
         });
-        scardVal = Number(gd?.[0]?.scard || 0);
+        gdRow = gd?.[0] || null;
       } catch (e) {}
 
-      if (scardVal > 0 && strGmid !== "superover2" && strGmid !== "goal2") {
+      const scardVal = Number(gdRow?.scard ?? fromHc?.scard ?? 0);
+      const isccVal = Number(gdRow?.iscc ?? fromHc?.iscc ?? 0);
+      const oldgmidVal = String(gdRow?.oldgmid || fromHc?.oldgmid || (scardVal === 1 ? strGmid : ""));
+
+      if (scardVal === 2) {
         scoreboard = {
           gmid: strGmid,
-          scard: scardVal,
+          scard: 2,
           embedUrl: `https://dzfytm4o128av.cloudfront.net/embed/${strGmid}?theme=dark`,
         };
-      } else {
-        const matchData = await Promise.race([
-          syncEngine.fetchLiveMatchData(gmid, numEtid),
-          new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
-        ]);
-        scoreboard = matchData?.scoreboard || null;
+      } else if ((scardVal === 1 || isccVal === 4) && oldgmidVal) {
+        const providerId = isccVal === 4 ? "7" : "1";
+        const snap = await getDimclScoreSnapshot(oldgmidVal, providerId, 2000);
+        if (snap) {
+          if (providerId === "7" || snap.teams) {
+            scoreboard = {
+              gmid: strGmid,
+              oldgmid: oldgmidVal,
+              scard: 1,
+              iscc: isccVal,
+              ...snap,
+            };
+          } else {
+            const payload = snap.data && typeof snap.data === "object" ? snap.data : snap;
+            scoreboard = {
+              gmid: strGmid,
+              oldgmid: oldgmidVal,
+              scard: 1,
+              iscc: isccVal,
+              ...payload,
+            };
+          }
+        }
+      }
+    }
+
+    if (!scoreboard) {
+      const cachedScore = syncEngine.matchCache?.get(strGmid)?.scoreboard || syncEngine.matchCache?.get(Number(gmid))?.scoreboard || null;
+      if (cachedScore && cachedScore.scard === 2) {
+        scoreboard = cachedScore;
       }
     }
 

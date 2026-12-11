@@ -2440,10 +2440,10 @@ class D247SyncEngine {
       rawData.find((m) => m.scard)?.scard ||
       hcMatch?.scard ||
       0;
-    if (!isSpecialGame && Boolean(scardVal)) {
+    if (!isSpecialGame && Number(scardVal) === 2) {
       extractedScoreboard = {
         gmid,
-        scard: scardVal,
+        scard: 2,
         embedUrl: `https://dzfytm4o128av.cloudfront.net/embed/${gmid}?theme=dark`,
       };
     } else {
