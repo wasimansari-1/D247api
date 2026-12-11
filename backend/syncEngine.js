@@ -2431,12 +2431,19 @@ class D247SyncEngine {
 
     // Only real matches with actual scard have scoreboards
     const isSpecialGame = gmid === "superover2" || gmid === "goal2";
-    if (
-      !isSpecialGame &&
-      Boolean(rawData[0]?.scard || rawData.some((m) => m.scard))
-    ) {
+    const hc = this.rawHighlightCache?.get(Number(eventMeta.etid || 4));
+    const hcMatch = [...(hc?.t1 || []), ...(hc?.t2 || [])].find(
+      (x) => String(x?.gmid) === String(gmid)
+    );
+    const scardVal =
+      rawData[0]?.scard ||
+      rawData.find((m) => m.scard)?.scard ||
+      hcMatch?.scard ||
+      0;
+    if (!isSpecialGame && Boolean(scardVal)) {
       extractedScoreboard = {
         gmid,
+        scard: scardVal,
         embedUrl: `https://dzfytm4o128av.cloudfront.net/embed/${gmid}?theme=dark`,
       };
     } else {

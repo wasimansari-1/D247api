@@ -152,6 +152,17 @@ module.exports = function (syncEngine) {
   router.all(["/highlight/:etid", "/highlighthomePrivate"], masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     const etid = Number(req.params.etid ?? req.body?.etid ?? req.query?.etid ?? 4);
     const fetchHighlight = async () => {
+      // Prefer authenticated highlighthomePrivate so live in-play (t2) & eCricket (e) match upstream exact order
+      const priv = await syncEngine.executeUpstream(`/highlighthomePrivate?etid=${etid}`, { etid, type: "all" }, false, 3000);
+      if (priv?.data && ((priv.data.t1?.length || 0) > 0 || (priv.data.t2?.length || 0) > 0)) {
+        const formatted = {
+          t1: Array.isArray(priv.data.t1) ? priv.data.t1 : [],
+          t2: Array.isArray(priv.data.t2) ? priv.data.t2 : [],
+        };
+        syncEngine.rawHighlightCache?.set(etid, { ...formatted, ts: Date.now() });
+        return formatted;
+      }
+
       try {
         const openResp = await axios.post(
           "https://diamondonline7.com/api/front/get_highlight_open_data",
@@ -182,17 +193,6 @@ module.exports = function (syncEngine) {
         }
       } catch (e) {}
 
-      const priv = await syncEngine.executeUpstream(`/highlighthomePrivate?etid=${etid}`, { etid, type: "all" }, false, 3000);
-      if (priv?.data) {
-        const formatted = {
-          t1: Array.isArray(priv.data.t1) ? priv.data.t1 : [],
-          t2: Array.isArray(priv.data.t2) ? priv.data.t2 : [],
-        };
-        if (formatted.t1.length || formatted.t2.length) {
-          syncEngine.rawHighlightCache?.set(etid, { ...formatted, ts: Date.now() });
-        }
-        return formatted;
-      }
       return null;
     };
 
@@ -532,14 +532,25 @@ module.exports = function (syncEngine) {
   // 10. Misc Front Proxies (highlightproduct, cricketvdata, worlisectiondata, casinoresults, searchgame, get_latest_events, launchother, welcomebanners)
   router.all("/worlisectiondata", masterGuard.guardMiddleware("casinoApi"), async (req, res) => {
     const body = req.body || {};
+    const sidNum = Number(body.sid ?? 1);
     const bodyStr = JSON.stringify(body);
+    const defaultBySid = () => {
+      if (sidNum === 1) return { Table: [{ single: 9.5, multi: 9.5, msg: "" }] };
+      if (sidNum === 2) return { Table: [{ sp: 140, dp: 240, tp: 700, msg: "" }] };
+      if (sidNum === 3) return { Table: [{ sp: 140, msg: "" }] };
+      if (sidNum === 4) return { Table: [{ dp: 240, msg: "" }] };
+      if (sidNum === 5) return { Table: [{ tp: 700, msg: "" }] };
+      return { Table: [{ jodi: 95, single: 9.5, multi: 9.5, sp: 140, dp: 240, tp: 700, msg: "" }] };
+    };
     const data = await cachedCoalesced(`proxy:/worlisectiondata:${bodyStr}`, 30000, async () => {
       const up = await syncEngine.executeUpstream("/worlisectiondata", body, false, 2000);
       if (up?.data?.Table?.length) return up.data;
-      if (String(body.gType || "").toLowerCase() === "worli3") {
-        const fb = await syncEngine.executeUpstream("/worlisectiondata", { ...body, gType: "worli" }, false, 2000);
-        if (fb?.data?.Table?.length) return fb.data;
-        return { Table: [{ single: 9.5, multi: 9.5, msg: "" }] };
+      if (["worli3", "worli"].includes(String(body.gType || "").toLowerCase())) {
+        if (String(body.gType || "").toLowerCase() === "worli3") {
+          const fb = await syncEngine.executeUpstream("/worlisectiondata", { ...body, gType: "worli" }, false, 2000);
+          if (fb?.data?.Table?.length) return fb.data;
+        }
+        return defaultBySid();
       }
       return up?.data ?? {};
     });
@@ -570,8 +581,54 @@ module.exports = function (syncEngine) {
   // 11. Sports Scoreboard & Live TV Endpoints
   router.get(["/sport/:etid/:gmid", "/dmd-score/:etid/:gmid"], masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     const { etid, gmid } = req.params;
-    const matchData = await syncEngine.fetchLiveMatchData(gmid, etid);
-    const scoreboard = matchData?.scoreboard || null;
+    const numEtid = Number(etid) || 4;
+    const strGmid = String(gmid);
+
+    let scoreboard = syncEngine.matchCache?.get(strGmid)?.scoreboard || syncEngine.matchCache?.get(Number(gmid))?.scoreboard || null;
+
+    // Fast path: resolve scard immediately from highlight cache (< 1ms)
+    if (!scoreboard && strGmid !== "superover2" && strGmid !== "goal2") {
+      const hc = syncEngine.rawHighlightCache?.get(numEtid);
+      const fromHc = [...(hc?.t1 || []), ...(hc?.t2 || [])].find(
+        (m) => String(m?.gmid) === strGmid
+      );
+      if (Number(fromHc?.scard || 0) > 0) {
+        scoreboard = {
+          gmid: strGmid,
+          scard: Number(fromHc.scard),
+          embedUrl: `https://dzfytm4o128av.cloudfront.net/embed/${strGmid}?theme=dark`,
+        };
+      }
+    }
+
+    if (!scoreboard) {
+      let scardVal = 0;
+      try {
+        const gd = await cachedCoalesced(`gamedetail:${numEtid}:${strGmid}`, 5000, async () => {
+          const up = await syncEngine.executeUpstream(`/gamedetailPrivate?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}`, {
+            etid: numEtid,
+            gmid: Number(gmid) || gmid,
+          });
+          return Array.isArray(up?.data) ? up.data : (up?.data ? [up.data] : []);
+        });
+        scardVal = Number(gd?.[0]?.scard || 0);
+      } catch (e) {}
+
+      if (scardVal > 0 && strGmid !== "superover2" && strGmid !== "goal2") {
+        scoreboard = {
+          gmid: strGmid,
+          scard: scardVal,
+          embedUrl: `https://dzfytm4o128av.cloudfront.net/embed/${strGmid}?theme=dark`,
+        };
+      } else {
+        const matchData = await Promise.race([
+          syncEngine.fetchLiveMatchData(gmid, numEtid),
+          new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
+        ]);
+        scoreboard = matchData?.scoreboard || null;
+      }
+    }
+
     if (req.path.includes("/dmd-score/")) {
       return res.json({
         ok: true,
