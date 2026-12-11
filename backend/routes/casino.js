@@ -1,7 +1,10 @@
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
+const https = require("https");
+const axios = require("axios");
 const masterGuard = require("../masterGuard");
+const streamAgent = new https.Agent({ keepAlive: false, family: 4 });
 
 module.exports = function (syncEngine) {
   const router = express.Router();
@@ -183,18 +186,21 @@ module.exports = function (syncEngine) {
 
     // Try fetching direct live stream HTML from upstream and rewrite asset base paths
     try {
-      const relayRes = await fetch(upstreamUrl, {
+      const relayRes = await axios.get(upstreamUrl, {
         headers: {
           "User-Agent":
             req.headers["user-agent"] ||
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-          Referer: "https://diamondonline7.com/"
+          Referer: "https://diamondonline7.com/",
         },
-        signal: AbortSignal.timeout(4000),
+        httpsAgent: streamAgent,
+        timeout: 4500,
+        responseType: "text",
+        validateStatus: () => true,
       });
 
-      if (relayRes.ok) {
-        let html = await relayRes.text();
+      if (relayRes.status >= 200 && relayRes.status < 300) {
+        let html = typeof relayRes.data === "string" ? relayRes.data : String(relayRes.data || "");
         if (html.includes("__STREAM_RELAY_ROUTE__") || html.includes("<html")) {
           // 1. Rewrite base to https://stream.trubets365.com/ so that /api/relay/route/${slug} resolves natively to 200 OK JSON!
           html = html.replace(/<base[^>]+>/gi, '<base href="https://stream.trubets365.com/">');
@@ -343,7 +349,7 @@ module.exports = function (syncEngine) {
     try {
       const streamData = await syncEngine.getCasinoStreamUrl(slug, clientIp);
       if (streamData?.upstreamUrl) {
-        const upRes = await fetch(streamData.upstreamUrl, {
+        const upRes = await axios.get(streamData.upstreamUrl, {
           headers: {
             "User-Agent":
               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -351,9 +357,13 @@ module.exports = function (syncEngine) {
             Origin: "https://diamondonline7.com",
             Cookie: syncEngine.config?.headers?.Cookie || "",
           },
+          httpsAgent: streamAgent,
+          timeout: 4500,
+          responseType: "text",
+          validateStatus: () => true,
         });
-        if (upRes.ok) {
-          let text = await upRes.text();
+        if (upRes.status >= 200 && upRes.status < 300) {
+          let text = typeof upRes.data === "string" ? upRes.data : String(upRes.data || "");
           // Inject base href so relative bundles and scripts load cleanly
           if (!text.includes("<base")) {
             text = text.replace(

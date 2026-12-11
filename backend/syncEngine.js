@@ -8,10 +8,14 @@
 const fs = require("fs");
 const path = require("path");
 const dns = require("dns");
+const https = require("https");
 const zlib = require("zlib");
+const axios = require("axios");
 const cacheService = require("./cacheService");
 
 dns.setDefaultResultOrder("ipv4first");
+
+const upstreamHttpsAgent = new https.Agent({ keepAlive: false, family: 4 });
 
 const SPORT_NAMES = {
   40: { name: "Politics", icon: "🏛️", etid: 40, order: 1 },
@@ -486,16 +490,16 @@ class D247SyncEngine {
       30 * 60 * 1000,
     );
 
-    // Watchdog every 10 seconds
+    // Watchdog every 15 seconds (only triggers if completely idle > 120s)
     setInterval(() => {
       const elapsed = Date.now() - this.lastSuccessfulSync;
-      if (elapsed > 45000 && !this.isLoggingIn) {
+      if (elapsed > 120000 && !this.isLoggingIn) {
         console.warn(
           `⚠️ Watchdog Warning: No upstream response for ${Math.round(elapsed / 1000)}s! Triggering emergency re-auth...`,
         );
         this.autoLoginDemo();
       }
-    }, 10000);
+    }, 15000);
   }
 
   async init() {
@@ -548,7 +552,7 @@ class D247SyncEngine {
     this.loginPromise = (async () => {
       console.log("🔄 Performing Automated Diamond Online Demo Login...");
       try {
-        const r1 = await fetch("https://diamondonline7.com/home", {
+        const r1 = await axios.get("https://diamondonline7.com/home", {
           headers: {
             "user-agent":
               this.config.headers["user-agent"] ||
@@ -556,19 +560,22 @@ class D247SyncEngine {
             origin: "https://diamondonline7.com",
             referer: "https://diamondonline7.com/",
           },
-          signal: AbortSignal.timeout(10000),
+          httpsAgent: upstreamHttpsAgent,
+          timeout: 12000,
+          validateStatus: () => true,
         });
-        const rawCookie = r1.headers.get("set-cookie");
+        const sc1 = r1.headers["set-cookie"];
+        const rawCookie1 = Array.isArray(sc1) ? sc1.join("; ") : (sc1 || "");
         let visitorCookie = "";
-        if (rawCookie) {
-          const match = rawCookie.match(/g_token=[^;]+/);
+        if (rawCookie1) {
+          const match = rawCookie1.match(/g_token=[^;]+/);
           if (match) visitorCookie = match[0];
         }
 
-        const r2 = await fetch(
+        const r2 = await axios.post(
           "https://diamondonline7.com/api/front/demo-login",
+          {},
           {
-            method: "POST",
             headers: {
               accept: "application/json, text/plain, */*",
               "content-type": "application/json",
@@ -580,20 +587,22 @@ class D247SyncEngine {
                 "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
               Cookie: visitorCookie || this.config.headers.Cookie,
             },
-            body: JSON.stringify({}),
-            signal: AbortSignal.timeout(10000),
+            httpsAgent: upstreamHttpsAgent,
+            timeout: 12000,
+            validateStatus: () => true,
           },
         );
 
-        const setCookie = r2.headers.get("set-cookie");
+        const sc2 = r2.headers["set-cookie"];
+        const setCookie = Array.isArray(sc2) ? sc2.join("; ") : (sc2 || "");
         let authCookie = visitorCookie;
         if (setCookie) {
           const match = setCookie.match(/g_token=[^;]+/);
           if (match) authCookie = match[0];
         }
 
-        const resData = await r2.json();
-        if (resData.status === 200 && authCookie) {
+        const resData = r2.data;
+        if (resData?.status === 200 && authCookie) {
           this.config.headers.Cookie = authCookie;
           this.saveConfig();
           this.lastSuccessfulSync = Date.now();
@@ -651,15 +660,15 @@ class D247SyncEngine {
         Cookie: this.config.headers.Cookie,
       };
 
-      const resp = await fetch(url, {
-        method: "POST",
+      const resp = await axios.post(url, body, {
         headers: sanitizedHeaders,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        httpsAgent: upstreamHttpsAgent,
+        timeout: timeoutMs,
+        validateStatus: () => true,
       });
 
-      if (!resp.ok) return null;
-      const data = await resp.json();
+      if (resp.status < 200 || resp.status >= 300) return null;
+      const data = resp.data;
 
       if (
         data &&
@@ -688,10 +697,10 @@ class D247SyncEngine {
    */
   async fetchSportsTree() {
     try {
-      const resp = await fetch(
+      const resp = await axios.post(
         "https://diamondonline7.com/api/front/get_tree_open_data",
+        {},
         {
-          method: "POST",
           headers: {
             accept: "application/json, text/plain, */*",
             "content-type": "application/json",
@@ -701,13 +710,14 @@ class D247SyncEngine {
               this.config.headers["user-agent"] ||
               "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
           },
-          body: JSON.stringify({}),
-          signal: AbortSignal.timeout(4000),
+          httpsAgent: upstreamHttpsAgent,
+          timeout: 6000,
+          validateStatus: () => true,
         },
       );
 
-      if (resp.ok) {
-        const json = await resp.json();
+      if (resp.status >= 200 && resp.status < 300) {
+        const json = resp.data;
         if (json && json.status === 200 && json.data) {
           this.lastSuccessfulSync = Date.now();
           this.sportsTree = {
@@ -1314,21 +1324,26 @@ class D247SyncEngine {
     const mappedSlug = D247SyncEngine.CASINO_SLUG_MAP?.[rawSlug] || rawSlug;
     try {
       const cookie = this.config?.headers?.Cookie || "";
-      const res = await fetch("https://diamondonline7.com/api/front/accstatepopup", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Cookie: cookie,
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        },
-        body: JSON.stringify({
+      const res = await axios.post(
+        "https://diamondonline7.com/api/front/accstatepopup",
+        {
           gmid: 0,
           mid: String(mid),
           gtype: mappedSlug,
           dtype: "cs",
-        }),
-      });
-      const data = await res.json().catch(() => null);
+        },
+        {
+          headers: {
+            "Content-Type": "application/json",
+            Cookie: cookie,
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+          },
+          httpsAgent: upstreamHttpsAgent,
+          timeout: 4000,
+          validateStatus: () => true,
+        },
+      );
+      const data = res.data;
       if (data && data.success && data.data) {
         return data.data.t1 || data.data;
       }
@@ -1576,10 +1591,10 @@ class D247SyncEngine {
       const fetchSingleSport = async (etid) => {
         // 1. Try unauthenticated fast open data endpoint
         try {
-          const openResp = await fetch(
+          const openResp = await axios.post(
             "https://diamondonline7.com/api/front/get_highlight_open_data",
+            { etid },
             {
-              method: "POST",
               headers: {
                 accept: "application/json, text/plain, */*",
                 "content-type": "application/json",
@@ -1589,13 +1604,14 @@ class D247SyncEngine {
                   this.config.headers["user-agent"] ||
                   "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
               },
-              body: JSON.stringify({ etid }),
-              signal: AbortSignal.timeout(4000),
+              httpsAgent: upstreamHttpsAgent,
+              timeout: 4000,
+              validateStatus: () => true,
             },
           );
 
-          if (openResp.ok) {
-            const openData = await openResp.json();
+          if (openResp.status >= 200 && openResp.status < 300) {
+            const openData = openResp.data;
             if (openData && openData.status === 200 && openData.data) {
               this.lastSuccessfulSync = Date.now();
               this.rawHighlightCache.set(etid, {

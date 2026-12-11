@@ -6,7 +6,10 @@
  */
 
 const express = require("express");
+const https = require("https");
+const axios = require("axios");
 const masterGuard = require("../masterGuard");
+const upstreamAgent = new https.Agent({ keepAlive: false, family: 4 });
 
 module.exports = function (syncEngine) {
   const router = express.Router();
@@ -37,7 +40,7 @@ module.exports = function (syncEngine) {
         inFlight.set(key, p);
       }
     }
-  }, 500);
+  }, 250);
 
   async function runHotLive(key, maxAgeMs, intervalMs, fetcher) {
     const now = Date.now();
@@ -150,20 +153,24 @@ module.exports = function (syncEngine) {
     const etid = Number(req.params.etid ?? req.body?.etid ?? req.query?.etid ?? 4);
     const fetchHighlight = async () => {
       try {
-        const openResp = await fetch("https://diamondonline7.com/api/front/get_highlight_open_data", {
-          method: "POST",
-          headers: {
-            accept: "application/json, text/plain, */*",
-            "content-type": "application/json",
-            origin: "https://diamondonline7.com",
-            referer: "https://diamondonline7.com/home",
-            "user-agent": syncEngine.config?.headers?.["user-agent"] || "Mozilla/5.0",
-          },
-          body: JSON.stringify({ etid }),
-          signal: AbortSignal.timeout(3000),
-        });
-        if (openResp.ok) {
-          const j = await openResp.json();
+        const openResp = await axios.post(
+          "https://diamondonline7.com/api/front/get_highlight_open_data",
+          { etid },
+          {
+            headers: {
+              accept: "application/json, text/plain, */*",
+              "content-type": "application/json",
+              origin: "https://diamondonline7.com",
+              referer: "https://diamondonline7.com/home",
+              "user-agent": syncEngine.config?.headers?.["user-agent"] || "Mozilla/5.0",
+            },
+            httpsAgent: upstreamAgent,
+            timeout: 3500,
+            validateStatus: () => true,
+          }
+        );
+        if (openResp.status >= 200 && openResp.status < 300) {
+          const j = openResp.data;
           if (j && j.status === 200 && j.data) {
             const formatted = {
               t1: Array.isArray(j.data.t1) ? j.data.t1 : [],
@@ -255,7 +262,7 @@ module.exports = function (syncEngine) {
     const gmid = req.params.gmid ?? req.body?.gmid ?? req.query?.gmid;
     if (!gmid) return res.status(400).json({ success: false, message: "gmid is required" });
 
-    const data = await runHotLive(`gamedata:${etid}:${gmid}`, 700, 500, async () => {
+    const data = await runHotLive(`gamedata:${etid}:${gmid}`, 450, 300, async () => {
       const up = await syncEngine.executeUpstream(
         `/gamedataPrivate?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}`,
         { etid: parseInt(etid) || etid, gmid: parseInt(gmid) || gmid, vir: true },
@@ -276,7 +283,7 @@ module.exports = function (syncEngine) {
     if (!rawType) return res.status(400).json({ success: false, message: "gType is required" });
     const targetSlug = resolveSlug(rawType);
 
-    const data = await runHotLive(`casinoData:${targetSlug}`, 700, 500, async () => {
+    const data = await runHotLive(`casinoData:${targetSlug}`, 450, 300, async () => {
       const up = await syncEngine.executeUpstream("/casino/data", { type: targetSlug });
       if (!up || !up.data) return null;
 
