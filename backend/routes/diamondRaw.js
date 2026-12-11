@@ -281,6 +281,19 @@ module.exports = function (syncEngine) {
       if (!up || !up.data) return null;
 
       const d = up.data;
+      if (Array.isArray(d)) {
+        return {
+          mid: d[0]?.mid ?? 1,
+          gtype: targetSlug,
+          lt: 0,
+          ft: 0,
+          card: "1,1,1",
+          remark: "",
+          sub: d,
+          t1: d,
+          t2: [],
+        };
+      }
       const t1 = d.t1 && typeof d.t1 === "object" ? d.t1 : {};
       const t2 = Array.isArray(d.t2) ? d.t2 : [];
 
@@ -384,20 +397,57 @@ module.exports = function (syncEngine) {
       return out;
     };
 
-    const data = await cachedCoalesced(`popup:${rawType}:${mid}`, 120000, async () => {
+    const data = await cachedCoalesced(`popup:${rawType}:${mid}`, 60000, async () => {
       const slugsToTry = rawType !== targetSlug ? [rawType, targetSlug] : [targetSlug];
-      for (const s of slugsToTry) {
-        const up = await syncEngine.executeUpstream("/accstatepopup", {
-          gmid,
-          mid: String(mid),
-          gtype: s,
-          dtype,
-        });
-        const norm = normalizePopup(up?.data);
-        if (norm?.t1?.rid) return norm;
+      const dtypesToTry = ["ballbyball", "goal2", "goal", "superover", "superover2", "superover3", "cricketv3"].includes(targetSlug)
+        ? [dtype, "sp"]
+        : [dtype];
+
+      for (const dt of dtypesToTry) {
+        for (const s of slugsToTry) {
+          const up = await syncEngine.executeUpstream("/accstatepopup", {
+            gmid,
+            mid: String(mid),
+            gtype: s,
+            dtype: dt,
+          });
+          const norm = normalizePopup(up?.data);
+          if (norm?.t1?.rid) return norm;
+        }
       }
       const fallback = await syncEngine.fetchCasinoRoundDetail(targetSlug, mid);
-      return normalizePopup(fallback ? { t1: fallback } : null);
+      const normFb = normalizePopup(fallback ? { t1: fallback } : null);
+      if (normFb?.t1?.rid) return normFb;
+
+      // Fallback from cached lastresults / table metadata so clicking recent result always opens modal cleanly
+      const lrCached = ramCache.get(`lastresults:${targetSlug}`)?.data;
+      const lrItem = Array.isArray(lrCached?.res)
+        ? lrCached.res.find((r) => String(r?.mid) === String(mid))
+        : null;
+      const winVal = lrItem?.win !== undefined ? String(lrItem.win) : "";
+      const tableMeta = (syncEngine.constructor.EXACT_77_CASINO_TABLES || []).find(
+        (t) => t.slug === targetSlug || t.slug === rawType
+      );
+      const nowStr = new Date().toLocaleString("en-US", {
+        month: "2-digit",
+        day: "2-digit",
+        year: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: true,
+      }).replace(",", "");
+      return {
+        t1: {
+          rid: String(mid),
+          mtime: nowStr,
+          ename: lrCached?.res1?.cname || tableMeta?.name || rawType.toUpperCase(),
+          rdesc: winVal ? `Winner: ${winVal}#Result Declared` : "Result Declared",
+          card: "",
+          winnat: winVal,
+          win: winVal,
+        },
+      };
     });
 
     res.json({ success: true, data: data || {} });
@@ -476,10 +526,25 @@ module.exports = function (syncEngine) {
   });
 
   // 10. Misc Front Proxies (highlightproduct, cricketvdata, worlisectiondata, casinoresults, searchgame, get_latest_events, launchother, welcomebanners)
+  router.all("/worlisectiondata", masterGuard.guardMiddleware("casinoApi"), async (req, res) => {
+    const body = req.body || {};
+    const bodyStr = JSON.stringify(body);
+    const data = await cachedCoalesced(`proxy:/worlisectiondata:${bodyStr}`, 1000, async () => {
+      const up = await syncEngine.executeUpstream("/worlisectiondata", body);
+      if (up?.data?.Table?.length) return up.data;
+      if (String(body.gType || "").toLowerCase() === "worli3") {
+        const fb = await syncEngine.executeUpstream("/worlisectiondata", { ...body, gType: "worli" });
+        if (fb?.data?.Table?.length) return fb.data;
+        return { Table: [{ single: 9.5, multi: 9.5, msg: "" }] };
+      }
+      return up?.data ?? {};
+    });
+    res.json({ success: true, data: data ?? {} });
+  });
+
   const genericProxies = [
     ["/highlightproduct", "/highlightproduct", "sportsApi", 30000],
     ["/cricketvdata", "/cricketvdata", "casinoApi", 1000],
-    ["/worlisectiondata", "/worlisectiondata", "casinoApi", 1000],
     ["/casinoresults", "/casinoresults", "casinoApi", 5000],
     ["/searchgame", "/searchgame", "sportsApi", 2000],
     ["/get_latest_events", "/get_latest_events", "sportsApi", 5000],
