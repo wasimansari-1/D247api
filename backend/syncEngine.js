@@ -1564,7 +1564,7 @@ class D247SyncEngine {
     this.isFetchingAllSports = true;
     try {
       this.sportsFetchTick++;
-      const isFullTick = this.sportsFetchTick % 10 === 1;
+      const isFullTick = this.sportsFetchTick % 40 === 1;
 
       // Hot sports
       const hotSportIds = [4, 1, 2];
@@ -2822,8 +2822,8 @@ class D247SyncEngine {
     // Refresh sports tree every 60s
     setInterval(() => this.fetchSportsTree(), 60000);
 
-    // Refresh all sports matches every 3000ms without flooding upstream
-    this.sportsTimer = setInterval(() => this.fetchAllLiveSports(), 3000);
+    // Refresh priority sports matches every 2500ms without flooding upstream
+    this.sportsTimer = setInterval(() => this.fetchAllLiveSports(), 2500);
 
     // Auto-renew session every 30 minutes in background
     setInterval(() => this.autoLoginDemo(), 30 * 60 * 1000);

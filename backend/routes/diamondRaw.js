@@ -13,6 +13,66 @@ module.exports = function (syncEngine) {
 
   const ramCache = new Map(); // key -> { data, ts }
   const inFlight = new Map(); // key -> Promise
+  const hotRegistry = new Map(); // key -> { fetcher, intervalMs, lastAccess, lastRefresh }
+
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of hotRegistry.entries()) {
+      if (now - entry.lastAccess > 10000) {
+        hotRegistry.delete(key);
+        continue;
+      }
+      if (now - entry.lastRefresh >= entry.intervalMs && !inFlight.has(key)) {
+        entry.lastRefresh = now;
+        const p = Promise.resolve()
+          .then(() => entry.fetcher())
+          .then((data) => {
+            if (data !== null && data !== undefined) {
+              ramCache.set(key, { data, ts: Date.now() });
+            }
+            return data;
+          })
+          .catch(() => null)
+          .finally(() => inFlight.delete(key));
+        inFlight.set(key, p);
+      }
+    }
+  }, 500);
+
+  async function runHotLive(key, maxAgeMs, intervalMs, fetcher) {
+    const now = Date.now();
+    const existing = ramCache.get(key);
+    hotRegistry.set(key, {
+      fetcher,
+      intervalMs,
+      lastAccess: now,
+      lastRefresh: existing ? existing.ts : 0,
+    });
+
+    if (existing && now - existing.ts <= maxAgeMs) {
+      return existing.data;
+    }
+
+    if (inFlight.has(key)) {
+      return await inFlight.get(key);
+    }
+
+    const p = (async () => {
+      try {
+        const data = await fetcher();
+        if (data !== null && data !== undefined) {
+          ramCache.set(key, { data, ts: Date.now() });
+          return data;
+        }
+      } catch (e) {
+      } finally {
+        inFlight.delete(key);
+      }
+      return existing ? existing.data : null;
+    })();
+    inFlight.set(key, p);
+    return await p;
+  }
 
   async function cachedCoalesced(key, ttlMs, fetcher, staleMs = Math.max(ttlMs * 10, 60000)) {
     const existing = ramCache.get(key);
@@ -40,7 +100,6 @@ module.exports = function (syncEngine) {
       return p;
     };
 
-    // Stale-While-Revalidate: return warm RAM instantaneously (<1ms) and refresh in background
     if (existing && now - existing.ts < staleMs) {
       triggerFetch();
       return existing.data;
@@ -49,10 +108,30 @@ module.exports = function (syncEngine) {
     return await triggerFetch();
   }
 
+  const EXACT_COMPAT_ALIAS = {
+    lucky6: "lucky5",
+    cricketv2: "superover3",
+    ab150: "ab4",
+    pdt20: "dt20",
+    tdt20: "dt20",
+    pdt6: "dt6",
+    tdt6: "dt6",
+    pteen20: "teen20",
+    tteen20: "teen20",
+    teen20v1: "teen20",
+    pteen: "teen",
+    tteen: "teen",
+    plucky7: "lucky7",
+    tlucky7: "lucky7",
+    pcard32: "card32",
+    tcard32: "card32",
+    pbaccarat: "baccarat",
+    tbaccarat: "baccarat",
+  };
+
   function resolveSlug(raw) {
-    const s = String(raw || "").trim();
-    const map = syncEngine?.constructor?.CASINO_SLUG_MAP || {};
-    return map[s.toLowerCase()] || s;
+    const s = String(raw || "").trim().toLowerCase();
+    return EXACT_COMPAT_ALIAS[s] || s;
   }
 
   // 1. Sports Tree ({ t1, t2 })
@@ -111,39 +190,72 @@ module.exports = function (syncEngine) {
     };
 
     const warm = syncEngine.rawHighlightCache?.get(etid);
-    if (warm && Date.now() - warm.ts < 60000) {
-      if (Date.now() - warm.ts >= 2000) {
-        cachedCoalesced(`highlight:${etid}`, 2000, fetchHighlight, 60000).catch(() => {});
-      }
+    if (warm && Date.now() - warm.ts <= 3000) {
       return res.json({ success: true, data: { t1: warm.t1, t2: warm.t2 } });
     }
-    const data = await cachedCoalesced(`highlight:${etid}`, 2000, fetchHighlight, 60000);
-    res.json({ success: true, data: data || { t1: [], t2: [] } });
+    const data = await runHotLive(`highlight:${etid}`, 2000, 2000, fetchHighlight);
+    res.json({ success: true, data: data || (warm ? { t1: warm.t1, t2: warm.t2 } : { t1: [], t2: [] }) });
   });
 
-  // 3. Game Detail Private
+  // 3. Game Detail Private (instant local highlight/inPlay resolution first, upstream fallback if missing)
   router.all("/gamedetail", masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     const etid = req.body?.etid ?? req.query?.etid ?? 4;
     const gmid = req.body?.gmid ?? req.query?.gmid ?? "";
+    const numEtid = Number(etid);
+    const strGmid = String(gmid);
+
+    const hc = syncEngine.rawHighlightCache?.get(numEtid);
+    const fromHighlight = [...(hc?.t1 || []), ...(hc?.t2 || [])].find(
+      (m) => String(m?.gmid) === strGmid
+    );
+    if (fromHighlight) {
+      return res.json({ success: true, data: [fromHighlight] });
+    }
+
+    const fromInPlay = (syncEngine.inPlayEvents || []).find(
+      (m) => String(m?.gmid) === strGmid
+    );
+    if (fromInPlay) {
+      return res.json({
+        success: true,
+        data: [{
+          gmid: fromInPlay.gmid,
+          ename: fromInPlay.eventName,
+          etid: fromInPlay.etid,
+          cname: fromInPlay.competition,
+          iplay: fromInPlay.inPlay,
+          stime: fromInPlay.stime,
+          tv: Boolean(fromInPlay.tv),
+          bm: Boolean(fromInPlay.bm),
+          f: Boolean(fromInPlay.fancy),
+          gscode: fromInPlay.gscode ?? 1,
+          oldgmid: fromInPlay.oldgmid || fromInPlay.gmid,
+          gtype: "match",
+        }],
+      });
+    }
+
     const qs = gmid ? `?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}` : "";
     const data = await cachedCoalesced(`gamedetail:${etid}:${gmid}`, 5000, async () => {
       const up = await syncEngine.executeUpstream(`/gamedetailPrivate${qs}`, {
         ...(req.body || {}),
-        etid,
-        gmid,
+        etid: Number(etid) || etid,
+        gmid: Number(gmid) || gmid,
       });
-      return up?.data ?? up ?? [];
+      if (Array.isArray(up?.data) && up.data.length > 0) return up.data;
+      if (up?.data && !Array.isArray(up.data) && typeof up.data === "object" && up.data.gmid) return [up.data];
+      return [];
     });
     res.json({ success: true, data: data || [] });
   });
 
-  // 4. Raw Game Data Private (markets[{ mid, mname, gtype, dtype, status, section[{ sid, nat, odds }] }])
+  // 4. Raw Game Data Private (0ms hot RAM live sync every 500ms)
   router.all(["/gamedata/:etid/:gmid", "/gamedataPrivate"], masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     const etid = req.params.etid ?? req.body?.etid ?? req.query?.etid ?? 4;
     const gmid = req.params.gmid ?? req.body?.gmid ?? req.query?.gmid;
     if (!gmid) return res.status(400).json({ success: false, message: "gmid is required" });
 
-    const data = await cachedCoalesced(`gamedata:${etid}:${gmid}`, 400, async () => {
+    const data = await runHotLive(`gamedata:${etid}:${gmid}`, 700, 500, async () => {
       const up = await syncEngine.executeUpstream(
         `/gamedataPrivate?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}`,
         { etid: parseInt(etid) || etid, gmid: parseInt(gmid) || gmid, vir: true },
@@ -158,13 +270,13 @@ module.exports = function (syncEngine) {
     res.json({ success: true, data: data || [] });
   });
 
-  // 5. Raw Casino Data (ensures both sub[] and t1/t2 + top-level lt/ft/mid/card/aall/ball/ares/bres)
+  // 5. Raw Casino Data (0ms hot RAM live sync every 500ms)
   router.all(["/casino/data/:gType", "/casino/data2"], masterGuard.guardMiddleware("casinoApi"), async (req, res) => {
     const rawType = req.params.gType || req.query?.gType || req.body?.gType || req.body?.type;
     if (!rawType) return res.status(400).json({ success: false, message: "gType is required" });
     const targetSlug = resolveSlug(rawType);
 
-    const data = await cachedCoalesced(`casinoData:${targetSlug}`, 350, async () => {
+    const data = await runHotLive(`casinoData:${targetSlug}`, 700, 500, async () => {
       const up = await syncEngine.executeUpstream("/casino/data", { type: targetSlug });
       if (!up || !up.data) return null;
 
@@ -232,12 +344,12 @@ module.exports = function (syncEngine) {
     res.json({ success: true, data });
   });
 
-  // 6. Raw Casino Last Results ({ res: [...], g: [...] })
+  // 6. Raw Casino Last Results ({ res: [...], g: [...] }) - 500ms hot sync
   router.all(["/casino/lastresults/:gType", "/casino/lastresults2"], masterGuard.guardMiddleware("casinoApi"), async (req, res) => {
     const rawType = req.params.gType || req.query?.gType || req.query?.type || req.body?.gType || req.body?.type || "teen20";
     const targetSlug = resolveSlug(rawType);
 
-    const data = await cachedCoalesced(`lastresults:${targetSlug}`, 2000, async () => {
+    const data = await runHotLive(`lastresults:${targetSlug}`, 1000, 1000, async () => {
       const up = await syncEngine.executeUpstream("/casino/lastresults", { gType: targetSlug, type: targetSlug, ismob: 1 });
       return up?.data || null;
     });
@@ -245,25 +357,47 @@ module.exports = function (syncEngine) {
     res.json({ success: true, data: data || { res: [], g: [] } });
   });
 
-  // 7. Raw Round Result Detail Popup (/accstatepopup)
+  // 7. Raw Round Result Detail Popup (/accstatepopup) across ALL casino tables
   router.all("/accstatepopup", masterGuard.guardMiddleware("casinoApi"), async (req, res) => {
-    const rawType = req.body?.gtype || req.body?.gType || req.body?.cType || req.query?.gtype || req.query?.gType || "teen20";
+    const rawType = String(req.body?.gtype || req.body?.gType || req.body?.cType || req.query?.gtype || req.query?.gType || "teen20").trim().toLowerCase();
     const targetSlug = resolveSlug(rawType);
     const mid = req.body?.mid ?? req.query?.mid;
     const gmid = req.body?.gmid ?? req.query?.gmid ?? 0;
     const dtype = req.body?.dtype ?? req.query?.dtype ?? "cs";
     if (!mid) return res.status(400).json({ success: false, message: "mid is required" });
 
-    const data = await cachedCoalesced(`popup:${targetSlug}:${mid}`, 60000, async () => {
-      const up = await syncEngine.executeUpstream("/accstatepopup", {
-        gmid,
-        mid: String(mid),
-        gtype: targetSlug,
-        dtype,
-      });
-      if (up?.data) return up.data;
+    const normalizePopup = (raw) => {
+      if (!raw || typeof raw !== "object") return null;
+      let t1 = Array.isArray(raw.t1) ? raw.t1[0] : (raw.t1 || (raw.rid ? raw : null));
+      if (!t1 || typeof t1 !== "object") return null;
+      const rid = String(t1.rid ?? mid);
+      const normalizedT1 = {
+        ...t1,
+        rid,
+        card: t1.card !== undefined && t1.card !== null ? String(t1.card) : "",
+        rdesc: t1.rdesc !== undefined && t1.rdesc !== null ? String(t1.rdesc) : (t1.desc ? String(t1.desc) : ""),
+        winnat: t1.winnat !== undefined && t1.winnat !== null ? String(t1.winnat) : "",
+        win: t1.win !== undefined && t1.win !== null ? String(t1.win) : "",
+      };
+      const out = { t1: normalizedT1 };
+      if (raw.t2 !== undefined) out.t2 = raw.t2;
+      return out;
+    };
+
+    const data = await cachedCoalesced(`popup:${rawType}:${mid}`, 120000, async () => {
+      const slugsToTry = rawType !== targetSlug ? [rawType, targetSlug] : [targetSlug];
+      for (const s of slugsToTry) {
+        const up = await syncEngine.executeUpstream("/accstatepopup", {
+          gmid,
+          mid: String(mid),
+          gtype: s,
+          dtype,
+        });
+        const norm = normalizePopup(up?.data);
+        if (norm?.t1?.rid) return norm;
+      }
       const fallback = await syncEngine.fetchCasinoRoundDetail(targetSlug, mid);
-      return fallback ? { t1: fallback } : null;
+      return normalizePopup(fallback ? { t1: fallback } : null);
     });
 
     res.json({ success: true, data: data || {} });
