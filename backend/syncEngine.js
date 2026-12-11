@@ -627,7 +627,7 @@ class D247SyncEngine {
     const url = `${this.config.baseUrl}${endpoint}`;
 
     try {
-      if (this.isLoggingIn && this.loginPromise) {
+      if (this.isLoggingIn && this.loginPromise && !this.config?.headers?.Cookie) {
         await this.loginPromise;
       }
 
@@ -1564,7 +1564,7 @@ class D247SyncEngine {
     this.isFetchingAllSports = true;
     try {
       this.sportsFetchTick++;
-      const isFullTick = this.sportsFetchTick % 8 === 1;
+      const isFullTick = this.sportsFetchTick % 10 === 1;
 
       // Hot sports
       const hotSportIds = [4, 1, 2];
@@ -2822,8 +2822,8 @@ class D247SyncEngine {
     // Refresh sports tree every 60s
     setInterval(() => this.fetchSportsTree(), 60000);
 
-    // Refresh all sports matches every 1500ms in parallel
-    this.sportsTimer = setInterval(() => this.fetchAllLiveSports(), 1500);
+    // Refresh all sports matches every 3000ms without flooding upstream
+    this.sportsTimer = setInterval(() => this.fetchAllLiveSports(), 3000);
 
     // Auto-renew session every 30 minutes in background
     setInterval(() => this.autoLoginDemo(), 30 * 60 * 1000);

@@ -14,31 +14,39 @@ module.exports = function (syncEngine) {
   const ramCache = new Map(); // key -> { data, ts }
   const inFlight = new Map(); // key -> Promise
 
-  async function cachedCoalesced(key, ttlMs, fetcher) {
+  async function cachedCoalesced(key, ttlMs, fetcher, staleMs = Math.max(ttlMs * 10, 60000)) {
     const existing = ramCache.get(key);
-    if (existing && Date.now() - existing.ts < ttlMs) {
+    const now = Date.now();
+    if (existing && now - existing.ts < ttlMs) {
       return existing.data;
     }
-    if (inFlight.has(key)) {
-      return await inFlight.get(key);
-    }
-    const p = (async () => {
-      try {
-        const data = await fetcher();
-        if (data !== null && data !== undefined) {
-          ramCache.set(key, { data, ts: Date.now() });
-          return data;
+
+    const triggerFetch = () => {
+      if (inFlight.has(key)) return inFlight.get(key);
+      const p = (async () => {
+        try {
+          const data = await fetcher();
+          if (data !== null && data !== undefined) {
+            ramCache.set(key, { data, ts: Date.now() });
+            return data;
+          }
+        } catch (e) {
+        } finally {
+          inFlight.delete(key);
         }
-      } finally {
-        inFlight.delete(key);
-      }
-      if (existing && Date.now() - existing.ts < Math.max(ttlMs * 5, 10000)) {
-        return existing.data;
-      }
-      return null;
-    })();
-    inFlight.set(key, p);
-    return await p;
+        return existing ? existing.data : null;
+      })();
+      inFlight.set(key, p);
+      return p;
+    };
+
+    // Stale-While-Revalidate: return warm RAM instantaneously (<1ms) and refresh in background
+    if (existing && now - existing.ts < staleMs) {
+      triggerFetch();
+      return existing.data;
+    }
+
+    return await triggerFetch();
   }
 
   function resolveSlug(raw) {
@@ -61,11 +69,7 @@ module.exports = function (syncEngine) {
   // 2. Highlight Home Raw ({ t1, t2 } with section/odds/sno/iplay/tv/f/bm/iscc)
   router.all(["/highlight/:etid", "/highlighthomePrivate"], masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     const etid = Number(req.params.etid ?? req.body?.etid ?? req.query?.etid ?? 4);
-    const warm = syncEngine.rawHighlightCache?.get(etid);
-    if (warm && Date.now() - warm.ts < 5000 && (warm.t1.length > 0 || warm.t2.length > 0)) {
-      return res.json({ success: true, data: { t1: warm.t1, t2: warm.t2 } });
-    }
-    const data = await cachedCoalesced(`highlight:${etid}`, 1500, async () => {
+    const fetchHighlight = async () => {
       try {
         const openResp = await fetch("https://diamondonline7.com/api/front/get_highlight_open_data", {
           method: "POST",
@@ -77,29 +81,43 @@ module.exports = function (syncEngine) {
             "user-agent": syncEngine.config?.headers?.["user-agent"] || "Mozilla/5.0",
           },
           body: JSON.stringify({ etid }),
-          signal: AbortSignal.timeout(3500),
+          signal: AbortSignal.timeout(3000),
         });
         if (openResp.ok) {
           const j = await openResp.json();
           if (j && j.status === 200 && j.data) {
-            return {
+            const formatted = {
               t1: Array.isArray(j.data.t1) ? j.data.t1 : [],
               t2: Array.isArray(j.data.t2) ? j.data.t2 : [],
             };
+            syncEngine.rawHighlightCache?.set(etid, { ...formatted, ts: Date.now() });
+            return formatted;
           }
         }
       } catch (e) {}
 
-      const priv = await syncEngine.executeUpstream(`/highlighthomePrivate?etid=${etid}`, { etid, type: "all" });
-      if (priv?.data && ((priv.data.t1 && priv.data.t1.length) || (priv.data.t2 && priv.data.t2.length))) {
-        return {
+      const priv = await syncEngine.executeUpstream(`/highlighthomePrivate?etid=${etid}`, { etid, type: "all" }, false, 3000);
+      if (priv?.data) {
+        const formatted = {
           t1: Array.isArray(priv.data.t1) ? priv.data.t1 : [],
           t2: Array.isArray(priv.data.t2) ? priv.data.t2 : [],
         };
+        if (formatted.t1.length || formatted.t2.length) {
+          syncEngine.rawHighlightCache?.set(etid, { ...formatted, ts: Date.now() });
+        }
+        return formatted;
       }
       return null;
-    });
+    };
 
+    const warm = syncEngine.rawHighlightCache?.get(etid);
+    if (warm && Date.now() - warm.ts < 60000) {
+      if (Date.now() - warm.ts >= 2000) {
+        cachedCoalesced(`highlight:${etid}`, 2000, fetchHighlight, 60000).catch(() => {});
+      }
+      return res.json({ success: true, data: { t1: warm.t1, t2: warm.t2 } });
+    }
+    const data = await cachedCoalesced(`highlight:${etid}`, 2000, fetchHighlight, 60000);
     res.json({ success: true, data: data || { t1: [], t2: [] } });
   });
 
