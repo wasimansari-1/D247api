@@ -137,33 +137,77 @@ setInterval(() => {
 module.exports = function (syncEngine) {
   const router = express.Router();
 
-  const ramCache = new Map(); // key -> { data, ts }
+  const ramCache = new Map(); // key -> { data, ts, emptyCount }
   const inFlight = new Map(); // key -> Promise
   const hotRegistry = new Map(); // key -> { fetcher, intervalMs, lastAccess, lastRefresh }
+
+  function isPayloadPopulated(data) {
+    if (data === null || data === undefined) return false;
+    if (Array.isArray(data)) return data.length > 0;
+    if (typeof data === "object") {
+      if ("t1" in data && "t2" in data && !("mid" in data) && !("sub" in data)) {
+        return (Array.isArray(data.t1) && data.t1.length > 0) || (Array.isArray(data.t2) && data.t2.length > 0);
+      }
+      if ("sub" in data || "t2" in data || "mid" in data) {
+        const hasSub = Array.isArray(data.sub) && data.sub.length > 0;
+        const hasT2 = Array.isArray(data.t2) && data.t2.length > 0;
+        const hasMid = Boolean(data.mid || data?.t1?.mid || data?.t1?.oldgmid);
+        return hasSub || hasT2 || hasMid;
+      }
+      return Object.keys(data).length > 0;
+    }
+    return true;
+  }
+
+  function writeRamCache(key, data) {
+    const existing = ramCache.get(key);
+    if (isPayloadPopulated(data)) {
+      ramCache.set(key, { data, ts: Date.now(), emptyCount: 0 });
+      return data;
+    }
+    // Never overwrite valid cached odds/markets with a transient 1-2s empty blip
+    if (existing && isPayloadPopulated(existing.data)) {
+      const nextEmpty = (existing.emptyCount || 0) + 1;
+      if (nextEmpty < 8 && Date.now() - existing.ts < 12000) {
+        existing.emptyCount = nextEmpty;
+        return existing.data;
+      }
+    }
+    if (data !== null && data !== undefined) {
+      ramCache.set(key, { data, ts: Date.now(), emptyCount: 0 });
+    }
+    return data;
+  }
+
+  function refreshHotKey(key, fetcher) {
+    if (inFlight.has(key)) return inFlight.get(key);
+    const p = Promise.resolve()
+      .then(() => fetcher())
+      .then((data) => {
+        if (data !== null && data !== undefined) {
+          return writeRamCache(key, data);
+        }
+        return ramCache.get(key)?.data ?? null;
+      })
+      .catch(() => ramCache.get(key)?.data ?? null)
+      .finally(() => inFlight.delete(key));
+    inFlight.set(key, p);
+    return p;
+  }
 
   setInterval(() => {
     const now = Date.now();
     for (const [key, entry] of hotRegistry.entries()) {
-      if (now - entry.lastAccess > 10000) {
+      if (now - entry.lastAccess > 25000) {
         hotRegistry.delete(key);
         continue;
       }
       if (now - entry.lastRefresh >= entry.intervalMs && !inFlight.has(key)) {
         entry.lastRefresh = now;
-        const p = Promise.resolve()
-          .then(() => entry.fetcher())
-          .then((data) => {
-            if (data !== null && data !== undefined) {
-              ramCache.set(key, { data, ts: Date.now() });
-            }
-            return data;
-          })
-          .catch(() => null)
-          .finally(() => inFlight.delete(key));
-        inFlight.set(key, p);
+        refreshHotKey(key, entry.fetcher);
       }
     }
-  }, 250);
+  }, 150);
 
   async function runHotLive(key, maxAgeMs, intervalMs, fetcher) {
     const now = Date.now();
@@ -179,25 +223,13 @@ module.exports = function (syncEngine) {
       return existing.data;
     }
 
-    if (inFlight.has(key)) {
-      return await inFlight.get(key);
+    // Non-blocking SWR for up to 12s while background refreshes immediately
+    if (existing && isPayloadPopulated(existing.data) && now - existing.ts <= 12000) {
+      refreshHotKey(key, fetcher);
+      return existing.data;
     }
 
-    const p = (async () => {
-      try {
-        const data = await fetcher();
-        if (data !== null && data !== undefined) {
-          ramCache.set(key, { data, ts: Date.now() });
-          return data;
-        }
-      } catch (e) {
-      } finally {
-        inFlight.delete(key);
-      }
-      return existing ? existing.data : null;
-    })();
-    inFlight.set(key, p);
-    return await p;
+    return await refreshHotKey(key, fetcher);
   }
 
   async function cachedCoalesced(key, ttlMs, fetcher, staleMs = Math.max(ttlMs * 10, 60000)) {
@@ -213,8 +245,7 @@ module.exports = function (syncEngine) {
         try {
           const data = await fetcher();
           if (data !== null && data !== undefined) {
-            ramCache.set(key, { data, ts: Date.now() });
-            return data;
+            return writeRamCache(key, data);
           }
         } catch (e) {
         } finally {
@@ -320,10 +351,10 @@ module.exports = function (syncEngine) {
     };
 
     const warm = syncEngine.rawHighlightCache?.get(etid);
-    if (warm && Date.now() - warm.ts <= 3000) {
+    if (warm && Date.now() - warm.ts <= 1500) {
       return res.json({ success: true, data: { t1: warm.t1, t2: warm.t2 } });
     }
-    const data = await runHotLive(`highlight:${etid}`, 2000, 2000, fetchHighlight);
+    const data = await runHotLive(`highlight:${etid}`, 800, 800, fetchHighlight);
     res.json({ success: true, data: data || (warm ? { t1: warm.t1, t2: warm.t2 } : { t1: [], t2: [] }) });
   });
 
@@ -396,7 +427,7 @@ module.exports = function (syncEngine) {
     const gmid = req.params.gmid ?? req.body?.gmid ?? req.query?.gmid;
     if (!gmid) return res.status(400).json({ success: false, message: "gmid is required" });
 
-    const data = await runHotLive(`gamedata:${etid}:${gmid}`, 450, 300, async () => {
+    const data = await runHotLive(`gamedata:${etid}:${gmid}`, 250, 200, async () => {
       const up = await syncEngine.executeUpstream(
         `/gamedataPrivate?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}`,
         { etid: parseInt(etid) || etid, gmid: parseInt(gmid) || gmid, vir: true },
@@ -411,13 +442,13 @@ module.exports = function (syncEngine) {
     res.json({ success: true, data: data || [] });
   });
 
-  // 5. Raw Casino Data (0ms hot RAM live sync every 500ms)
+  // 5. Raw Casino Data (0ms hot RAM live sync every 200ms)
   router.all(["/casino/data/:gType", "/casino/data2"], masterGuard.guardMiddleware("casinoApi"), async (req, res) => {
     const rawType = req.params.gType || req.query?.gType || req.body?.gType || req.body?.type;
     if (!rawType) return res.status(400).json({ success: false, message: "gType is required" });
     const targetSlug = resolveSlug(rawType);
 
-    const data = await runHotLive(`casinoData:${targetSlug}`, 450, 300, async () => {
+    const data = await runHotLive(`casinoData:${targetSlug}`, 250, 200, async () => {
       const up = await syncEngine.executeUpstream("/casino/data", { type: targetSlug });
       if (!up || !up.data) return null;
 
