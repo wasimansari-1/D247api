@@ -826,7 +826,14 @@ module.exports = function (syncEngine) {
 
   router.get(["/dmd-tv/:etid/:gmid", "/livetv/:etid/:gmid"], masterGuard.guardMiddleware("tvStream"), async (req, res) => {
     const { etid, gmid } = req.params;
-    const clientIp = req.headers["x-forwarded-for"]?.split(",")[0] || req.socket.remoteAddress || "103.21.244.2";
+    const rawIp =
+      req.query?.ip ||
+      req.headers["cf-connecting-ip"] ||
+      req.headers["x-real-ip"] ||
+      req.headers["x-forwarded-for"] ||
+      req.socket.remoteAddress ||
+      "191.215.48.170";
+    const clientIp = syncEngine.sanitizeIpv4(rawIp);
     const tv = await syncEngine.getSportsTvUrl(gmid, etid, clientIp);
     return res.json({
       ok: true,

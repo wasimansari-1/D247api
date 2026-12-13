@@ -1353,28 +1353,41 @@ class D247SyncEngine {
     return null;
   }
 
+  sanitizeIpv4(raw) {
+    const first = String(raw || "").split(",")[0].trim().replace(/^::ffff:/i, "");
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(first) && !first.startsWith("127.") && !first.startsWith("10.") && !first.startsWith("192.168.")) {
+      return first;
+    }
+    return "191.215.48.170";
+  }
+
   /**
    * Get Live TV Stream for Sports Match directly from Diamond Online (/gettv)
    */
-  async getSportsTvUrl(gmid, etid = 4, ip = "103.21.244.2") {
+  async getSportsTvUrl(gmid, etid = 4, ip = "191.215.48.170") {
+    const cleanIp = this.sanitizeIpv4(ip);
     if (
       gmid === "superover2" ||
       gmid === "goal2" ||
       EXACT_79_CASINO_TABLES.some((t) => t.slug === gmid)
     ) {
-      return this.getCasinoStreamUrl(gmid, ip);
+      return this.getCasinoStreamUrl(gmid, cleanIp);
     }
 
-    const cacheKey = String(gmid);
+    const cacheKey = `${gmid}:${cleanIp}`;
     const cachedTv = this.sportsTvCache.get(cacheKey);
-    if (cachedTv && Date.now() - cachedTv.fetchedAt < 15000) {
+    if (
+      cachedTv &&
+      Date.now() - cachedTv.fetchedAt < 15000 &&
+      !/^https?:\/\/[^/]+\/.*:/.test(String(cachedTv.data?.streamUrl || ""))
+    ) {
       return cachedTv.data;
     }
 
     try {
       const res = await this.executeUpstream("/gettv", {
         gmid: parseInt(gmid) || gmid,
-        ip: ip || "103.21.244.2",
+        ip: cleanIp,
         cid: 1,
       });
 
