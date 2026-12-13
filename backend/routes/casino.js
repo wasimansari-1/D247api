@@ -167,7 +167,7 @@ module.exports = function (syncEngine) {
     res.removeHeader("Content-Security-Policy");
     res.removeHeader("X-Frame-Options");
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Permissions-Policy", "unload=*");
+    res.setHeader("Permissions-Policy", "unload=(*)");
     res.setHeader("Content-Type", "text/html; charset=utf-8");
 
     const targetSlug = syncEngine?.constructor?.CASINO_SLUG_MAP?.[slug.toLowerCase()] || slug;
@@ -204,6 +204,7 @@ module.exports = function (syncEngine) {
         if (html.includes("__STREAM_RELAY_ROUTE__") || html.includes("<html")) {
           // 1. Rewrite base to https://stream.trubets365.com/ so that /api/relay/route/${slug} resolves natively to 200 OK JSON!
           html = html.replace(/<base[^>]+>/gi, '<base href="https://stream.trubets365.com/">');
+          html = html.replace(/<script[^>]*(?:cloudflareinsights|\/cdn-cgi\/)[^>]*>[\s\S]*?<\/script>/gi, "");
 
           // 2. Rewrite asset paths to reliable CDN
           html = html.replace(/href=["'](?:(?:\/stream-assets\/)|(?:\.\/))?player\//gi, 'href="https://stream.trubets365.com/stream-assets/player/');
@@ -343,7 +344,7 @@ module.exports = function (syncEngine) {
 
     res.removeHeader("X-Frame-Options");
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Permissions-Policy", "unload=*");
+    res.setHeader("Permissions-Policy", "unload=(*)");
     res.setHeader("Content-Type", "text/html; charset=utf-8");
 
     try {
