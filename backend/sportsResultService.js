@@ -502,9 +502,10 @@ class SportsResultService {
       }
 
       // 4. Over-by-over / N over runs / Odd-Even ("6 over run IND adv", "1st Innings 10 Overs Line", "Only 4 over run", "1st inn 10 over run odd even")
+      // Skip fractional mid-over markets like "6.3 over run IND" using (?<![.\d])
       const overMatch =
-        nameLower.match(/(?:(\d+)(?:st|nd|rd|th)?\s*inn(?:ings?)?.*?)?\b(\d+)\s*over\b/) ||
-        nameLower.match(/\bonly\s*(\d+)\s*over\b/);
+        nameLower.match(/(?:(\d+)(?:st|nd|rd|th)?\s*inn(?:ings?)?.*?)?(?<![.\d])(\d+)\s*over\b/) ||
+        nameLower.match(/\bonly\s*(?<![.\d])(\d+)\s*over\b/);
       if (overMatch) {
         let innNum = overMatch[1] ? Number(overMatch[1]) : (nameLower.includes("2nd") ? 2 : null);
         const ovNum = Number(overMatch[2] || overMatch[1]);
