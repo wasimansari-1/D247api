@@ -86,6 +86,24 @@ export default function DocsModal({ onClose }) {
       desc: 'Playable video stream URLs and multi-CDN streaming sources for active matches.',
       sampleParams: 'gmid: Match Event ID',
       exampleUrl: '/api/sports/superover2/stream'
+    },
+    {
+      id: 'sp-results-all',
+      method: 'GET',
+      path: '/api/sports/results?etid=4&status=declared',
+      title: 'All Sports Declared Results (Every Market)',
+      desc: 'Scraped declared results across all sports & markets: Match Odds, Bookmaker, Toss, Session Overs, Odd/Even, Fall of Wickets, Player Runs, and Game/Set winners.',
+      sampleParams: 'etid (optional), gmid (optional), status=declared (optional), limit (default 100)',
+      exampleUrl: '/api/sports/results?etid=4'
+    },
+    {
+      id: 'sp-results-match',
+      method: 'GET',
+      path: '/api/sports/results/:gmid?etid=4',
+      title: 'Match Market-Wise Declared Results',
+      desc: 'Fetches & scrapes every market declared result (Match Winner, Bookmaker, Toss, 6/10/15/20/50 Over Runs, Fall of Wickets, Player Runs) for a specific match.',
+      sampleParams: 'gmid: Match Event ID (path), etid: Sport Event Type ID (query, default 4)',
+      exampleUrl: '/api/sports/results/498174655?etid=4'
     }
   ];
 

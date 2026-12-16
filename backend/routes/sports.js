@@ -1,5 +1,6 @@
 const express = require('express');
 const masterGuard = require('../masterGuard');
+const sportsResultService = require('../sportsResultService');
 
 module.exports = function(syncEngine) {
   const router = express.Router();
@@ -124,6 +125,38 @@ module.exports = function(syncEngine) {
       gmid,
       data: scorecard
     });
+  });
+
+  // Get Declared Sports Results across ALL matches or filtered by sport/status
+  router.get('/results', masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
+    try {
+      const { etid, gmid, status, limit } = req.query || {};
+      if (gmid && req.query?.refresh !== 'false') {
+        const numEtid = Number(etid || 4);
+        const matchMeta = syncEngine.inPlayEvents.find((e) => String(e.gmid) === String(gmid)) || {};
+        await sportsResultService.getMatchResults(String(gmid), numEtid, { refresh: true, meta: matchMeta });
+      }
+      const list = sportsResultService.getAllResults({ etid, gmid, status, limit });
+      res.json({ success: true, total: list.length, data: list });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  });
+
+  // Get All Declared & Pending Market Results for a Specific Match
+  router.get('/results/:gmid', masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
+    try {
+      const gmid = String(req.params.gmid);
+      const matchMeta = syncEngine.inPlayEvents.find((e) => String(e.gmid) === gmid) || {};
+      const numEtid = Number(req.query.etid || matchMeta.etid || 4);
+      const result = await sportsResultService.getMatchResults(gmid, numEtid, {
+        refresh: req.query.refresh !== 'false',
+        meta: matchMeta,
+      });
+      res.json({ success: true, gmid, data: result });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
   });
 
   return router;

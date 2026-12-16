@@ -273,6 +273,72 @@ module.exports = function (syncEngine) {
         },
       },
       {
+        category: "Sports Navigation & Match Feeds",
+        method: "GET",
+        path: "/api/sports/results",
+        summary: "All Declared Sports Results (Per-Market)",
+        description:
+          "Returns scraped & market-settled results across all sports (Cricket, Football, Tennis, etc.) including Match Odds, Bookmaker, Toss, Over Runs, Odd/Even, Fall of Wickets, and Player Runs.",
+        parameters: [
+          { name: "etid", in: "query", required: false, type: "number", example: 4 },
+          { name: "gmid", in: "query", required: false, type: "string", example: "498174655" },
+          { name: "status", in: "query", required: false, type: "string", example: "declared" },
+          { name: "limit", in: "query", required: false, type: "number", example: 50 },
+        ],
+        responseSample: {
+          success: true,
+          total: 12,
+          data: [
+            {
+              gmid: "498174655",
+              etid: 4,
+              eventName: "India v Sri Lanka",
+              matchStatus: "LIVE",
+              winner: null,
+              toss: { winner: "INDIA", decision: "bat" },
+              scoreSummary: { inningsNumber: 1, runs: 66, wickets: 1, overs: "10.0" },
+              totalDeclaredMarkets: 5,
+              declaredMarkets: [
+                { marketName: "IND Will Win Toss", gtype: "fancy1", status: "DECLARED", result: "YES", source: "scorecard" },
+                { marketName: "6 over run IND adv", gtype: "fancy", status: "DECLARED", result: "42", numericScore: 42, source: "scorecard" },
+                { marketName: "10 over run IND adv", gtype: "fancy", status: "DECLARED", result: "66", numericScore: 66, source: "scorecard" },
+                { marketName: "1st inn 10 over run odd even IND", gtype: "oddeven", status: "DECLARED", result: "EVEN", numericScore: 66, source: "scorecard" }
+              ]
+            }
+          ]
+        }
+      },
+      {
+        category: "Sports Navigation & Match Feeds",
+        method: "GET",
+        path: "/api/sports/results/:gmid",
+        summary: "Match Declared Result (Every Market by Match ID)",
+        description:
+          "Scrapes live/final match scorecard & market settlement state for a specific gmid and returns declared results for Match Odds, Bookmaker, Toss, Session Overs, Fall of Wicket, and Batter Runs.",
+        parameters: [
+          { name: "gmid", in: "path", required: true, type: "string", example: "498174655" },
+          { name: "etid", in: "query", required: false, type: "number", example: 4 },
+        ],
+        responseSample: {
+          success: true,
+          gmid: "498174655",
+          data: {
+            gmid: "498174655",
+            etid: 4,
+            eventName: "India v Sri Lanka",
+            matchStatus: "COMPLETED",
+            winner: "INDIA",
+            resultText: "India won by 45 runs",
+            toss: { winner: "INDIA", decision: "bat" },
+            declaredMarkets: [
+              { marketName: "MATCH_ODDS", gtype: "match", status: "DECLARED", result: "India", source: "scorecard" },
+              { marketName: "Bookmaker", gtype: "match1", status: "DECLARED", result: "India", source: "scorecard" },
+              { marketName: "IND Will Win Toss", gtype: "fancy1", status: "DECLARED", result: "YES", source: "scorecard" }
+            ]
+          }
+        }
+      },
+      {
         category: "Live Casino Feeds (77 Tables)",
         method: "GET",
         path: "/api/casino/tables",

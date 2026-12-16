@@ -12,10 +12,17 @@ const https = require("https");
 const zlib = require("zlib");
 const axios = require("axios");
 const cacheService = require("./cacheService");
+const sportsResultService = require("./sportsResultService");
 
 dns.setDefaultResultOrder("ipv4first");
 
-const upstreamHttpsAgent = new https.Agent({ keepAlive: false, family: 4 });
+const upstreamHttpsAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15000,
+  maxSockets: 128,
+  maxFreeSockets: 32,
+  family: 4,
+});
 
 const SPORT_NAMES = {
   40: { name: "Politics", icon: "🏛️", etid: 40, order: 1 },
@@ -472,7 +479,7 @@ class D247SyncEngine {
     this.isPolling = false;
     this.isFetchingAllSports = false;
     this.isSyncingTick = false;
-    this.pollIntervalMs = 500; // 500ms for instant rate updates
+    this.pollIntervalMs = 150; // 150ms for <0.15s real-time rate updates
     this.timer = null;
     this.sportsTimer = null;
     this.isLoggingIn = false;
@@ -711,7 +718,7 @@ class D247SyncEngine {
               "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Mobile Safari/537.36",
           },
           httpsAgent: upstreamHttpsAgent,
-          timeout: 6000,
+          timeout: 10000,
           validateStatus: () => true,
         },
       );
@@ -1483,7 +1490,7 @@ class D247SyncEngine {
       exists: false,
     };
 
-    const isMatchSuspended = gscode === 0 || matchStatus === "SUSPENDED";
+    const isMatchSuspended = Number(gscode) === 0 || (matchStatus === "SUSPENDED" && Number(gscode) !== 1);
 
     if (Array.isArray(section) && section.length > 0) {
       let r1 = section.find((s) => s.sno === 1);
@@ -1530,8 +1537,11 @@ class D247SyncEngine {
           }
         }
 
+        const secStatusUpper = String(sec.gstatus || "").trim().toUpperCase();
         const isExplicitlySuspended =
-          isMatchSuspended || sec.gscode === 0 || sec.gstatus === "SUSPENDED";
+          isMatchSuspended ||
+          Number(sec.gscode) === 0 ||
+          ["SUSPENDED", "BALL RUNNING", "CLOSED"].includes(secStatusUpper);
         const cacheKey = `runner_${sec.sid || sec.nat || "col"}`;
 
         if (
@@ -2270,9 +2280,11 @@ class D247SyncEngine {
             }
           }
 
+          const fStatusUpper = String(f.gstatus || "").trim().toUpperCase();
           const isSuspended =
-            f.gstatus === "SUSPENDED" ||
-            f.gscode === 0 ||
+            Number(m.gscode) === 0 ||
+            Number(f.gscode) === 0 ||
+            ["SUSPENDED", "BALL RUNNING", "CLOSED"].includes(fStatusUpper) ||
             (yesOdds === 0 && noOdds === 0);
 
           fancyList.push({
@@ -2313,9 +2325,11 @@ class D247SyncEngine {
             }
           }
 
+          const fStatusUpper = String(f.gstatus || "").trim().toUpperCase();
           const isSuspended =
-            f.gstatus === "SUSPENDED" ||
-            f.gscode === 0 ||
+            Number(m.gscode) === 0 ||
+            Number(f.gscode) === 0 ||
+            ["SUSPENDED", "BALL RUNNING", "CLOSED"].includes(fStatusUpper) ||
             (backRate === 0 && layRate === 0);
 
           fancy1List.push({
@@ -2378,10 +2392,14 @@ class D247SyncEngine {
                 ? backs[backs.length - 1]
                 : { price: 0, size: 0 };
             let bestLay = lays.length > 0 ? lays[0] : { price: 0, size: 0 };
+            const marketHardClosed =
+              Number(m.gscode) === 0 ||
+              (m.status === "SUSPENDED" && Number(m.gscode) !== 1);
+            const secStatusUpper = String(sec.gstatus || "").trim().toUpperCase();
             const isExplicitlySuspended =
-              m.status === "SUSPENDED" ||
-              sec.gstatus === "SUSPENDED" ||
-              sec.gscode === 0;
+              marketHardClosed ||
+              Number(sec.gscode) === 0 ||
+              ["SUSPENDED", "BALL RUNNING", "CLOSED"].includes(secStatusUpper);
             const runnerKey = `m_${gmid}_${sec.sid || sec.nat}`;
 
             if (
@@ -2429,11 +2447,12 @@ class D247SyncEngine {
           }
         }
 
+        const hasActiveRunner = runners.some((r) => !r.suspended);
         markets.push({
           marketId: String(m.mid || `${gmid}_${mIdx}`),
           marketName: m.mname || "Match Odds",
           marketType: m.mname === "MATCH_ODDS" ? "match_odds" : "normal",
-          status: m.status,
+          status: Number(m.gscode) === 1 && hasActiveRunner ? "OPEN" : m.status,
           min: m.min || 100,
           max: m.max || 25000,
           rem: m.rem || "",
@@ -2638,6 +2657,12 @@ class D247SyncEngine {
         Array.isArray(rawRes.data) &&
         rawRes.data.length > 0
       ) {
+        sportsResultService.observeGamedata(
+          matchMeta.etid,
+          gmid,
+          rawRes.data,
+          matchMeta,
+        );
         const formatted = this.formatGameData(
           gmid,
           matchMeta.etid,
@@ -2852,14 +2877,28 @@ class D247SyncEngine {
       `⚡ D247 Real-Time Upstream Sync Engine Started! Running every ${this.pollIntervalMs}ms...`,
     );
 
-    // Poll active match odds every 500ms
+    // Poll active match odds every 150ms
     this.timer = setInterval(() => this.syncTick(), this.pollIntervalMs);
 
-    // Refresh sports tree every 60s
-    setInterval(() => this.fetchSportsTree(), 60000);
+    // Refresh sports tree every 120s
+    setInterval(() => this.fetchSportsTree(), 120000);
 
-    // Refresh priority sports matches every 2500ms without flooding upstream
-    this.sportsTimer = setInterval(() => this.fetchAllLiveSports(), 2500);
+    // Refresh priority sports matches every 1000ms without flooding upstream
+    this.sportsTimer = setInterval(() => this.fetchAllLiveSports(), 1000);
+
+    // Scrape declared results across active cricket & tracked matches every 20s
+    setInterval(async () => {
+      try {
+        const targets = (this.inPlayEvents || [])
+          .filter((e) => Number(e.etid) === 4 && e.gmid && /^\d+$/.test(String(e.gmid)))
+          .slice(0, 12);
+        await Promise.allSettled(
+          targets.map((m) =>
+            sportsResultService.scrapeMatchScorecard(m.gmid, m.etid, m),
+          ),
+        );
+      } catch (e) {}
+    }, 20000);
 
     // Auto-renew session every 30 minutes in background
     setInterval(() => this.autoLoginDemo(), 30 * 60 * 1000);

@@ -10,7 +10,14 @@ const https = require("https");
 const axios = require("axios");
 const WebSocket = require("ws");
 const masterGuard = require("../masterGuard");
-const upstreamAgent = new https.Agent({ keepAlive: false, family: 4 });
+const sportsResultService = require("../sportsResultService");
+const upstreamAgent = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15000,
+  maxSockets: 64,
+  maxFreeSockets: 16,
+  family: 4,
+});
 
 // Shared dimclscore Socket.IO client state for scard=1 (virtual/e-cricket & legacy)
 const dimclCache = new Map(); // `${providerId}:${eventId}` -> { summary, ts }
@@ -165,10 +172,12 @@ module.exports = function (syncEngine) {
       ramCache.set(key, { data, ts: Date.now(), emptyCount: 0 });
       return data;
     }
-    // Never overwrite valid cached odds/markets with a transient 1-2s empty blip
+    // Never overwrite valid cached odds/markets with a transient empty blip
     if (existing && isPayloadPopulated(existing.data)) {
       const nextEmpty = (existing.emptyCount || 0) + 1;
-      if (nextEmpty < 8 && Date.now() - existing.ts < 12000) {
+      const maxEmptyPolls = key.startsWith("gamedata:") ? 4 : 8;
+      const maxStaleMs = key.startsWith("gamedata:") ? 3000 : 12000;
+      if (nextEmpty < maxEmptyPolls && Date.now() - existing.ts < maxStaleMs) {
         existing.emptyCount = nextEmpty;
         return existing.data;
       }
@@ -207,7 +216,7 @@ module.exports = function (syncEngine) {
         refreshHotKey(key, entry.fetcher);
       }
     }
-  }, 150);
+  }, 80);
 
   async function runHotLive(key, maxAgeMs, intervalMs, fetcher) {
     const now = Date.now();
@@ -421,18 +430,22 @@ module.exports = function (syncEngine) {
     res.json({ success: true, data: [] });
   });
 
-  // 4. Raw Game Data Private (0ms hot RAM live sync every 500ms)
+  // 4. Raw Game Data Private (0ms hot RAM live sync every 90ms)
   router.all(["/gamedata/:etid/:gmid", "/gamedataPrivate"], masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     const etid = req.params.etid ?? req.body?.etid ?? req.query?.etid ?? 4;
     const gmid = req.params.gmid ?? req.body?.gmid ?? req.query?.gmid;
     if (!gmid) return res.status(400).json({ success: false, message: "gmid is required" });
 
-    const data = await runHotLive(`gamedata:${etid}:${gmid}`, 250, 200, async () => {
+    const data = await runHotLive(`gamedata:${etid}:${gmid}`, 90, 90, async () => {
       const up = await syncEngine.executeUpstream(
         `/gamedataPrivate?etid=${encodeURIComponent(etid)}&gmid=${encodeURIComponent(gmid)}`,
         { etid: parseInt(etid) || etid, gmid: parseInt(gmid) || gmid, vir: true },
       );
       if (up && up.success && Array.isArray(up.data)) {
+        const numEtid = Number(etid) || 4;
+        const hc = syncEngine.rawHighlightCache?.get(numEtid);
+        const hcMeta = [...(hc?.t1 || []), ...(hc?.t2 || [])].find((m) => String(m?.gmid) === String(gmid)) || {};
+        sportsResultService.observeGamedata(numEtid, String(gmid), up.data, hcMeta);
         return up.data;
       }
       if (Array.isArray(up?.data)) return up.data;
@@ -440,6 +453,31 @@ module.exports = function (syncEngine) {
     });
 
     res.json({ success: true, data: data || [] });
+  });
+
+  // 4b. Sports Declared Results (per-market & full match settlement)
+  router.all(["/sports/results", "/sportsresults"], masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
+    const { etid, gmid, status, limit, refresh } = { ...(req.query || {}), ...(req.body || {}) };
+    if (gmid && String(refresh) !== "false") {
+      const numEtid = Number(etid) || 4;
+      const hc = syncEngine.rawHighlightCache?.get(numEtid);
+      const hcMeta = [...(hc?.t1 || []), ...(hc?.t2 || [])].find((m) => String(m?.gmid) === String(gmid)) || {};
+      await sportsResultService.getMatchResults(String(gmid), numEtid, { refresh: true, meta: hcMeta });
+    }
+    const list = sportsResultService.getAllResults({ etid, gmid, status, limit });
+    res.json({ success: true, total: list.length, data: list });
+  });
+
+  router.get("/sports/results/:gmid", masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
+    const gmid = String(req.params.gmid);
+    const numEtid = Number(req.query?.etid || 4);
+    const hc = syncEngine.rawHighlightCache?.get(numEtid);
+    const hcMeta = [...(hc?.t1 || []), ...(hc?.t2 || [])].find((m) => String(m?.gmid) === gmid) || {};
+    const data = await sportsResultService.getMatchResults(gmid, numEtid, {
+      refresh: req.query?.refresh !== "false",
+      meta: hcMeta,
+    });
+    res.json({ success: true, gmid, data });
   });
 
   // 5. Raw Casino Data (0ms hot RAM live sync every 200ms)
