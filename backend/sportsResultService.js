@@ -24,7 +24,7 @@ const cfAgent = new https.Agent({
 
 function normText(s) {
   return String(s || "")
-    .replace(/\./g, " ")
+    .replace(/[_.]/g, " ")
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
@@ -502,11 +502,13 @@ class SportsResultService {
       }
 
       // 4. Over-by-over / N over runs / Odd-Even ("6 over run IND adv", "1st Innings 10 Overs Line", "Only 4 over run", "1st inn 10 over run odd even")
-      // Check raw lowercased name (preserving dots) so "6.3 over run IND" is never misparsed as over 3
+      // Skip bhav rate markets and fractional mid-over markets like "6.3 over run IND"
       const rawLower = String(mkt.mname || "").replace(/\s+/g, " ").trim().toLowerCase();
-      const overMatch =
+      const isBhav = /\bbhav\b/i.test(rawLower);
+      const overMatch = !isBhav && (
         rawLower.match(/(?:(\d+)(?:st|nd|rd|th)?\s*inn(?:ings?)?.*?)?(?<![.\d])(\d+)\s*over\b/) ||
-        rawLower.match(/\bonly\s*(?<![.\d])(\d+)\s*over\b/);
+        rawLower.match(/\bonly\s*(?<![.\d])(\d+)\s*over\b/)
+      );
       if (overMatch) {
         let innNum = overMatch[1] ? Number(overMatch[1]) : (nameLower.includes("2nd") ? 2 : null);
         const ovNum = Number(overMatch[2] || overMatch[1]);
@@ -524,6 +526,13 @@ class SportsResultService {
             mkt.numericScore = val;
             mkt.declaredAt = nowIso;
             mkt.source = "scorecard";
+          } else if (gtype === "cricketcasino") {
+            const digit = ((val % 10) + 10) % 10;
+            mkt.status = "DECLARED";
+            mkt.result = `${digit} Number`;
+            mkt.numericScore = val;
+            mkt.declaredAt = nowIso;
+            mkt.source = "scorecard";
           } else {
             mkt.status = "DECLARED";
             mkt.result = String(val);
@@ -535,8 +544,8 @@ class SportsResultService {
         }
       }
 
-      // 5. Fall of Wicket ("Fall of 1st Wicket", "1st wkt runs")
-      const fowMatch = nameLower.match(/(?:fall of\s*)?(\d+)(?:st|nd|rd|th)?\s*w(?:ic)?k(?:e)?t\b/);
+      // 5. Fall of Wicket ("Fall of 1st Wicket", "1st wkt IND", skipping "bhav" and "meter")
+      const fowMatch = !isBhav && !nameLower.includes("meter") && nameLower.match(/(?:fall of\s*)?(\d+)(?:st|nd|rd|th)?\s*w(?:ic)?k(?:e)?t\b/);
       if (fowMatch) {
         const wNum = Number(fowMatch[1]);
         const innNum = nameLower.includes("2nd") ? 2 : 1;
@@ -568,10 +577,10 @@ class SportsResultService {
         }
       }
 
-      // 7. Individual Batter Runs ("Virat Kohli runs")
-      if (nameLower.endsWith(" runs") || nameLower.endsWith(" run")) {
-        const pName = mkt.mname.replace(/\s+runs?$/i, "").replace(/\s+adv$/i, "").trim();
-        const bat = rec.batters?.[normText(pName)];
+      // 7. Individual Batter Runs / Meter ("Virat Kohli runs", "S Gill meter")
+      if (nameLower.endsWith(" runs") || nameLower.endsWith(" run") || nameLower.endsWith(" meter")) {
+        const pName = mkt.mname.replace(/\s+(?:runs?|meter)$/i, "").replace(/\s+adv$/i, "").trim();
+        const bat = rec.batters?.[normText(pName)] || Object.values(rec.batters || {}).find((b) => teamMatches(b.name, pName));
         if (bat && (bat.isOut || rec.matchStatus === "COMPLETED")) {
           mkt.status = "DECLARED";
           mkt.result = String(bat.runs);

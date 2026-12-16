@@ -2886,17 +2886,32 @@ class D247SyncEngine {
     // Refresh priority sports matches every 1000ms without flooding upstream
     this.sportsTimer = setInterval(() => this.fetchAllLiveSports(), 1000);
 
-    // Scrape declared results across active cricket & tracked matches every 20s
+    // Scrape declared results across active Cricket, Tennis & Football matches every 20s
     setInterval(async () => {
       try {
-        const targets = (this.inPlayEvents || [])
-          .filter((e) => Number(e.etid) === 4 && e.gmid && /^\d+$/.test(String(e.gmid)))
-          .slice(0, 12);
-        await Promise.allSettled(
-          targets.map((m) =>
-            sportsResultService.scrapeMatchScorecard(m.gmid, m.etid, m),
-          ),
-        );
+        const liveTargets = (this.inPlayEvents || [])
+          .filter((e) => e.inPlay && [4, 2, 1].includes(Number(e.etid)) && e.gmid && /^\d+$/.test(String(e.gmid)))
+          .slice(0, 30);
+
+        for (let i = 0; i < liveTargets.length; i += 6) {
+          const batch = liveTargets.slice(i, i + 6);
+          await Promise.allSettled(
+            batch.map(async (m) => {
+              const up = await this.executeUpstream(
+                `/gamedataPrivate?etid=${m.etid}&gmid=${m.gmid}`,
+                { etid: Number(m.etid), gmid: Number(m.gmid), vir: true },
+                false,
+                3500,
+              );
+              if (up?.success && Array.isArray(up.data) && up.data.length > 0) {
+                sportsResultService.observeGamedata(Number(m.etid), String(m.gmid), up.data, m);
+              }
+              if (Number(m.etid) === 4) {
+                await sportsResultService.scrapeMatchScorecard(m.gmid, m.etid, m);
+              }
+            }),
+          );
+        }
       } catch (e) {}
     }, 20000);
 
