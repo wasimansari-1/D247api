@@ -2581,6 +2581,13 @@ class D247SyncEngine {
             formatted.status = t1.lt === 0 ? "SUSPENDED" : "IN_PLAY";
             formatted.streamUrl = `/api/casino/${gmid}/livetv`;
             formatted.recentResults = (recentRes || []).slice(0, 15);
+            try {
+              const latestMid = recentRes?.[0]?.mid;
+              const recPrev = sportsResultService.matches.get(gmid);
+              const needDetail = latestMid && String(recPrev?.latestSettledRoundId || "") !== String(latestMid);
+              const detail = needDetail ? await this.fetchCasinoRoundDetail(gmid, latestMid) : null;
+              sportsResultService.ingestSuperOverRound(gmid, rawRes.data, recentRes || [], detail);
+            } catch (e) {}
 
             this.matchCache.set(gmid, formatted);
             return formatted;
@@ -2917,6 +2924,22 @@ class D247SyncEngine {
             liveTargets.push({ gmid: pendingGmid, etid: 4 });
             seenLiveSet.add(pendingGmid);
           }
+        }
+
+        // Refresh Super Over / Super Over 2 latest settled round results in background
+        for (const soSlug of ["superover2", "superover"]) {
+          try {
+            const recentRes = await this.fetchCasinoRecentResults(soSlug);
+            const latestMid = recentRes?.[0]?.mid;
+            const recPrev = sportsResultService.matches.get(soSlug);
+            if (latestMid && String(recPrev?.latestSettledRoundId || "") !== String(latestMid)) {
+              const [rawRes, detail] = await Promise.all([
+                this.executeUpstream("/casino/data", { type: soSlug }, false, 3000),
+                this.fetchCasinoRoundDetail(soSlug, latestMid),
+              ]);
+              sportsResultService.ingestSuperOverRound(soSlug, rawRes?.data || null, recentRes || [], detail);
+            }
+          } catch (e) {}
         }
 
         for (let i = 0; i < liveTargets.length; i += 6) {

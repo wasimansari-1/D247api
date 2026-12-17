@@ -1843,6 +1843,7 @@ class SportsResultService {
       .map((m) => ({
         mid: m.mid,
         sid: m.sid || null,
+        roundId: m.roundId || null,
         marketName: m.mname,
         parentMarket: m.parentMarket || null,
         gtype: m.gtype,
@@ -1892,8 +1893,357 @@ class SportsResultService {
       results: declaredMarkets,
       pendingMarketsCount: activeOrPendingMarkets.length,
       pendingMarkets: activeOrPendingMarkets,
+      ...(rec.currentRoundId ? { currentRoundId: rec.currentRoundId } : {}),
+      ...(rec.latestSettledRoundId ? { latestSettledRoundId: rec.latestSettledRoundId } : {}),
+      ...(Array.isArray(rec.roundResults) ? { roundResults: rec.roundResults } : {}),
       updatedAt: rec.updatedAt,
     };
+  }
+
+  /**
+   * Ingest official Diamond Super Over / Super Over 2 (/casino/data + /accstatepopup) round details.
+   * Keyed strictly by exact settled roundId (rid) so rapid rounds never cross-contaminate.
+   */
+  ingestSuperOverRound(gmid, liveRawData = null, recentResults = [], roundDetail = null) {
+    const id = String(gmid || "").toLowerCase();
+    if (id !== "superover2" && id !== "superover") return null;
+
+    const rec = this.ensureMatchRecord(id, 4, {
+      eventName:
+        liveRawData?.t1?.ename ||
+        (id === "superover" ? "IND Vs ENG Super Over" : "IND Vs ENG Super Over2"),
+      competition: "Diamond Virtual Cricket",
+      iplay: true,
+    });
+    rec.cfSupported = false;
+
+    const now = Date.now();
+    const t1 = liveRawData?.t1 || {};
+    const t2 = Array.isArray(liveRawData?.t2) ? liveRawData.t2 : [];
+    const curRoundId = t1.gmid || t1.oldgmid ? String(t1.gmid || t1.oldgmid) : rec.currentRoundId || null;
+    rec.currentRoundId = curRoundId;
+
+    if (t2.length > 0) {
+      rec.superOverTemplateMarkets = t2;
+    }
+
+    // Store pending live markets specifically for the active roundId
+    const nextMarkets = {};
+    for (const m of rec.superOverTemplateMarkets || t2) {
+      const mname = m.mname || "Market";
+      const gtype = m.gtype || "match";
+      const sections = Array.isArray(m.section) ? m.section : [];
+      if (["fancy", "fancy1", "oddeven"].includes(gtype)) {
+        for (const s of sections) {
+          const sKey = `live:${m.mid || gtype}:${s.sid || normText(s.nat)}`;
+          nextMarkets[sKey] = {
+            marketKey: sKey,
+            mid: String(m.mid || ""),
+            sid: s.sid,
+            roundId: curRoundId,
+            mname: s.nat || mname,
+            parentMarket: mname,
+            gtype,
+            status: Number(s.gscode) === 0 || String(s.gstatus).toUpperCase() === "SUSPENDED" ? "SUSPENDED" : "OPEN",
+            result: null,
+            runners: [],
+          };
+        }
+      } else {
+        const mKey = `live:${m.mid || normText(mname)}`;
+        const snapshotRunners = sections.map((s) => ({
+          sid: s.sid,
+          nat: String(s.nat || "").trim(),
+          back: Number((s.odds || []).find((o) => String(o.otype).toLowerCase() === "back")?.odds || 0),
+          lay: Number((s.odds || []).find((o) => String(o.otype).toLowerCase() === "lay")?.odds || 0),
+        }));
+        nextMarkets[mKey] = {
+          marketKey: mKey,
+          mid: String(m.mid || ""),
+          roundId: curRoundId,
+          mname,
+          gtype,
+          runners: snapshotRunners,
+          status: snapshotRunners.some((r) => r.back > 0 || r.lay > 0) ? "OPEN" : "SUSPENDED",
+          result: null,
+          resultSid: null,
+        };
+      }
+    }
+
+    // Store official settled round results keyed strictly by rid
+    rec.settledRoundsMap = rec.settledRoundsMap || {};
+    const applySettledRoundToMarkets = (dmList) => {
+      for (const dm of dmList || []) {
+        const dKey = `settled:${dm.roundId}:${dm.mid}:${dm.sid || normText(dm.marketName)}`;
+        nextMarkets[dKey] = {
+          marketKey: dKey,
+          mid: dm.mid,
+          sid: dm.sid,
+          roundId: dm.roundId,
+          mname: dm.marketName,
+          parentMarket: dm.parentMarket,
+          gtype: dm.gtype,
+          status: "DECLARED",
+          result: dm.result,
+          resultSid: dm.resultSid,
+          numericScore: dm.numericScore,
+          source: dm.source || "accstatepopup",
+          declaredAt: dm.declaredAt,
+        };
+      }
+    };
+
+    if (!roundDetail && rec.latestSettledRoundId && rec.settledRoundsMap[rec.latestSettledRoundId]) {
+      applySettledRoundToMarkets(rec.settledRoundsMap[rec.latestSettledRoundId].declaredMarkets);
+    }
+
+    if (roundDetail && roundDetail.rid && roundDetail.winnat) {
+      const rid = String(roundDetail.rid);
+      const winnat = String(roundDetail.winnat).trim();
+      const rdesc = String(roundDetail.rdesc || "").trim();
+      const balls = Array.isArray(roundDetail.score) ? roundDetail.score : [];
+
+      // Group deliveries per team & cross-verify exact sum against rdesc ("IND : 9 | ENG : 14")
+      const teamBalls = {};
+      const teamTotals = {};
+      for (const b of balls) {
+        const team = String(b.nat || "").trim().toUpperCase();
+        if (!team) continue;
+        if (!teamBalls[team]) {
+          teamBalls[team] = [];
+          teamTotals[team] = 0;
+        }
+        teamBalls[team].push(b);
+        teamTotals[team] += Number(b.run ?? 0);
+      }
+
+      const rdescTotals = {};
+      for (const part of rdesc.split("|")) {
+        const pm = part.match(/^\s*([A-Za-z0-9 ._-]+?)\s*:\s*(\d+)\s*$/);
+        if (pm) rdescTotals[pm[1].trim().toUpperCase()] = Number(pm[2]);
+      }
+
+      const templateList = rec.superOverTemplateMarkets || t2;
+      const roundDeclared = [];
+      const nowIso = new Date().toISOString();
+
+      for (const m of templateList) {
+        const mname = m.mname || "Market";
+        const gtype = m.gtype || "match";
+        const sections = Array.isArray(m.section) ? m.section : [];
+
+        if (["fancy", "fancy1", "oddeven"].includes(gtype)) {
+          for (const s of sections) {
+            const title = String(s.nat || mname).replace(/\u00a0/g, " ").trim();
+            const titleLow = rawClean(title);
+            if (/\bbhav\b/i.test(titleLow)) continue;
+
+            // A. "1 over run IND" / "1 over run ENG"
+            const ovM = title.match(/^1\s*over\s*run\s+([A-Za-z0-9]+)$/i);
+            if (ovM) {
+              const tCode = ovM[1].toUpperCase();
+              const ballSum = teamTotals[tCode];
+              const descSum = rdescTotals[tCode];
+              if (
+                ballSum !== undefined &&
+                (descSum === undefined || descSum === ballSum)
+              ) {
+                roundDeclared.push({
+                  mid: String(m.mid || ""),
+                  sid: s.sid,
+                  roundId: rid,
+                  marketName: title,
+                  parentMarket: mname,
+                  gtype,
+                  status: "DECLARED",
+                  result: String(ballSum),
+                  resultSid: null,
+                  numericScore: ballSum,
+                  source: "accstatepopup",
+                  declaredAt: nowIso,
+                });
+              }
+              continue;
+            }
+
+            // B. "0.6 Over Wicket IND" / "0.6 Over Zero IND" / "0.6 Over One IND" / "Two" / "Three" / "Boundry" / "Four" / "Six"
+            const ballM = title.match(
+              /^0\.([1-6])\s*over\s+(wicket|zero|one|two|three|four|six|boundry|boundary)\s+([A-Za-z0-9]+)$/i,
+            );
+            if (ballM) {
+              const ballIdx = Number(ballM[1]) - 1;
+              const outcome = ballM[2].toLowerCase();
+              const tCode = ballM[3].toUpperCase();
+              const b = teamBalls[tCode]?.[ballIdx];
+              if (b) {
+                const isWkt = Boolean(b.wkt);
+                const run = Number(b.run ?? 0);
+                let hit = null;
+                if (outcome === "wicket") hit = isWkt;
+                else if (outcome === "zero") hit = !isWkt && run === 0;
+                else if (outcome === "one") hit = !isWkt && run === 1;
+                else if (outcome === "two") hit = !isWkt && run === 2;
+                else if (outcome === "three") hit = !isWkt && run === 3;
+                else if (outcome === "four") hit = !isWkt && run === 4;
+                else if (outcome === "six") hit = !isWkt && run === 6;
+                else if (outcome === "boundry" || outcome === "boundary") {
+                  hit = !isWkt && (run === 4 || run === 6);
+                }
+                if (hit !== null) {
+                  roundDeclared.push({
+                    mid: String(m.mid || ""),
+                    sid: s.sid,
+                    roundId: rid,
+                    marketName: title,
+                    parentMarket: mname,
+                    gtype,
+                    status: "DECLARED",
+                    result: hit ? "YES" : "NO",
+                    resultSid: null,
+                    numericScore: run,
+                    source: "accstatepopup",
+                    declaredAt: nowIso,
+                  });
+                }
+              }
+            }
+          }
+        } else if (normText(mname) === "bookmaker" || normText(mname) === "match odds") {
+          const matchedRunner = findMatchingRunner(
+            sections.map((s) => ({ sid: s.sid, nat: String(s.nat || "").trim() })),
+            winnat,
+            winnat,
+          );
+          if (matchedRunner || winnat) {
+            roundDeclared.push({
+              mid: String(m.mid || ""),
+              sid: null,
+              roundId: rid,
+              marketName: mname,
+              parentMarket: null,
+              gtype,
+              status: "DECLARED",
+              result: matchedRunner ? matchedRunner.nat : winnat,
+              resultSid: matchedRunner?.sid || null,
+              numericScore: null,
+              source: "accstatepopup",
+              declaredAt: nowIso,
+            });
+          }
+        }
+      }
+
+      // If no template markets were loaded yet, still record Bookmaker/Team Runs from official detail
+      if (roundDeclared.length === 0) {
+        roundDeclared.push({
+          mid: "bookmaker",
+          sid: null,
+          roundId: rid,
+          marketName: "Bookmaker",
+          parentMarket: null,
+          gtype: "match1",
+          status: "DECLARED",
+          result: winnat,
+          resultSid: winnat === "IND" ? 1 : winnat === "ENG" ? 2 : null,
+          numericScore: null,
+          source: "accstatepopup",
+          declaredAt: nowIso,
+        });
+        for (const [tCode, val] of Object.entries(rdescTotals)) {
+          if (teamTotals[tCode] === undefined || teamTotals[tCode] === val) {
+            roundDeclared.push({
+              mid: "fancy",
+              sid: null,
+              roundId: rid,
+              marketName: `1 over run ${tCode}`,
+              parentMarket: "Fancy",
+              gtype: "fancy",
+              status: "DECLARED",
+              result: String(val),
+              resultSid: null,
+              numericScore: val,
+              source: "accstatepopup",
+              declaredAt: nowIso,
+            });
+          }
+        }
+      }
+
+      rec.settledRoundsMap[rid] = {
+        mid: rid,
+        mtime: roundDetail.mtime || null,
+        winner: winnat,
+        winSid: roundDetail.win || null,
+        rdesc,
+        teamRuns: Object.keys(rdescTotals).length > 0 ? rdescTotals : teamTotals,
+        ballsCountByTeam: Object.fromEntries(
+          Object.entries(teamBalls).map(([k, v]) => [k, v.length]),
+        ),
+        declaredMarkets: roundDeclared,
+        settledAt: nowIso,
+      };
+      rec.latestSettledRoundId = rid;
+      rec.winner = winnat;
+      rec.resultText = rdesc;
+      rec.matchStatus = "COMPLETED";
+
+      for (const dm of roundDeclared) {
+        const dKey = `settled:${rid}:${dm.mid}:${dm.sid || normText(dm.marketName)}`;
+        nextMarkets[dKey] = {
+          marketKey: dKey,
+          mid: dm.mid,
+          sid: dm.sid,
+          roundId: rid,
+          mname: dm.marketName,
+          parentMarket: dm.parentMarket,
+          gtype: dm.gtype,
+          status: "DECLARED",
+          result: dm.result,
+          resultSid: dm.resultSid,
+          numericScore: dm.numericScore,
+          source: "accstatepopup",
+          declaredAt: dm.declaredAt,
+        };
+      }
+    }
+
+    // Also include recentResults list order (last 15 settled rounds)
+    const orderedRounds = [];
+    const seenRids = new Set();
+    for (const rr of recentResults || []) {
+      const rid = String(rr.mid || "");
+      if (!rid || seenRids.has(rid)) continue;
+      seenRids.add(rid);
+      if (rec.settledRoundsMap[rid]) {
+        orderedRounds.push(rec.settledRoundsMap[rid]);
+      } else if (rr.winner) {
+        orderedRounds.push({
+          mid: rid,
+          winner: rr.winner,
+          rdesc: rr.desc || "",
+          declaredMarkets: [],
+        });
+      }
+    }
+    for (const [rid, val] of Object.entries(rec.settledRoundsMap)) {
+      if (!seenRids.has(rid)) orderedRounds.unshift(val);
+    }
+
+    // Keep map bounded to last 20 settled rounds
+    if (orderedRounds.length > 20) {
+      const keepSet = new Set(orderedRounds.slice(0, 20).map((x) => x.mid));
+      for (const k of Object.keys(rec.settledRoundsMap)) {
+        if (!keepSet.has(k)) delete rec.settledRoundsMap[k];
+      }
+    }
+
+    rec.roundResults = orderedRounds.slice(0, 15);
+    rec.markets = nextMarkets;
+    rec.updatedAt = new Date().toISOString();
+    rec.updatedAtMs = now;
+    this.dirty = true;
+    return rec;
   }
 
   async getMatchResults(gmid, etid = 4, options = {}) {

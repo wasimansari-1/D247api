@@ -127,14 +127,38 @@ module.exports = function(syncEngine) {
     });
   });
 
+  async function refreshSuperOverIfNeeded(gmid) {
+    const id = String(gmid || "").toLowerCase();
+    if (id !== "superover2" && id !== "superover") return;
+    const [rawRes, recentRes] = await Promise.all([
+      syncEngine.executeUpstream("/casino/data", { type: id }),
+      syncEngine.fetchCasinoRecentResults(id),
+    ]);
+    const targetMid = (recentRes && recentRes[0]?.mid) || null;
+    const detail = targetMid
+      ? await syncEngine.fetchCasinoRoundDetail(id, targetMid)
+      : null;
+    sportsResultService.ingestSuperOverRound(
+      id,
+      rawRes?.success ? rawRes.data : null,
+      recentRes || [],
+      detail,
+    );
+  }
+
   // Get Declared Sports Results across ALL matches or filtered by sport/status
   router.get('/results', masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     try {
       const { etid, gmid, status, limit } = req.query || {};
       if (gmid && req.query?.refresh !== 'false') {
-        const numEtid = Number(etid || 4);
-        const matchMeta = syncEngine.inPlayEvents.find((e) => String(e.gmid) === String(gmid)) || {};
-        await sportsResultService.getMatchResults(String(gmid), numEtid, { refresh: true, meta: matchMeta });
+        const strGmid = String(gmid).toLowerCase();
+        if (strGmid === 'superover2' || strGmid === 'superover') {
+          await refreshSuperOverIfNeeded(strGmid);
+        } else {
+          const numEtid = Number(etid || 4);
+          const matchMeta = syncEngine.inPlayEvents.find((e) => String(e.gmid) === String(gmid)) || {};
+          await sportsResultService.getMatchResults(String(gmid), numEtid, { refresh: true, meta: matchMeta });
+        }
       }
       const list = sportsResultService.getAllResults({ etid, gmid, status, limit });
       res.json({ success: true, total: list.length, data: list });
@@ -147,6 +171,19 @@ module.exports = function(syncEngine) {
   router.get('/results/:gmid', masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     try {
       const gmid = String(req.params.gmid);
+      const lowerGmid = gmid.toLowerCase();
+      if (lowerGmid === 'superover2' || lowerGmid === 'superover') {
+        await refreshSuperOverIfNeeded(lowerGmid);
+        const requestedMid = req.query.mid ? String(req.query.mid) : null;
+        if (requestedMid) {
+          const specDetail = await syncEngine.fetchCasinoRoundDetail(lowerGmid, requestedMid);
+          if (specDetail) {
+            sportsResultService.ingestSuperOverRound(lowerGmid, null, [], specDetail);
+          }
+        }
+        const out = await sportsResultService.getMatchResults(lowerGmid, 4, { refresh: false });
+        return res.json({ success: true, gmid: lowerGmid, data: out });
+      }
       const matchMeta = syncEngine.inPlayEvents.find((e) => String(e.gmid) === gmid) || {};
       const numEtid = Number(req.query.etid || matchMeta.etid || 4);
       const result = await sportsResultService.getMatchResults(gmid, numEtid, {
