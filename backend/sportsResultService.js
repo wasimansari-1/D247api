@@ -16,7 +16,56 @@ const RESULTS_FILE = path.join(DATA_DIR, "sportsResults.json");
 const MAX_STORED_MATCHES = 300;
 const STALE_CUTOFF_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_ACTIVE_WS_TRACKERS = 25;
-const EVAL_VERSION = 2;
+const EVAL_VERSION = 3;
+
+const GENERIC_TEAM_WORDS = new Set([
+  "united",
+  "city",
+  "town",
+  "rovers",
+  "athletic",
+  "sporting",
+  "fc",
+  "sc",
+  "cf",
+  "ac",
+  "afc",
+  "kings",
+  "capitals",
+  "royals",
+  "super",
+  "giants",
+  "titans",
+  "knight",
+  "knights",
+  "riders",
+  "warriors",
+  "challengers",
+  "sunrisers",
+  "dragons",
+  "lions",
+  "eagles",
+  "tigers",
+  "wolves",
+  "hawks",
+  "stars",
+  "heat",
+  "strikers",
+  "hurricanes",
+  "scorchers",
+  "renegades",
+  "sixers",
+  "thunder",
+  "women",
+  "men",
+  "t10",
+  "t20",
+  "xi",
+  "club",
+  "sports",
+  "cricket",
+  "team",
+]);
 
 const CAUGHT_WICKET_TYPES = new Set([
   "CAUGHT",
@@ -130,9 +179,76 @@ function teamMatches(a, b) {
   if (na === nb) return true;
   if (na.length >= 3 && hasWholeToken(nb, na)) return true;
   if (nb.length >= 3 && hasWholeToken(na, nb)) return true;
-  const wa = na.split(" ").filter((w) => w.length > 3 && !STOP_WORDS.has(w));
-  const wb = nb.split(" ").filter((w) => w.length > 3 && !STOP_WORDS.has(w));
+  const wa = na
+    .split(" ")
+    .filter((w) => w.length > 3 && !STOP_WORDS.has(w) && !GENERIC_TEAM_WORDS.has(w));
+  const wb = nb
+    .split(" ")
+    .filter((w) => w.length > 3 && !STOP_WORDS.has(w) && !GENERIC_TEAM_WORDS.has(w));
   return wa.some((w) => wb.includes(w));
+}
+
+function findMatchingRunner(runners, targetName, targetCode) {
+  if (!Array.isArray(runners) || runners.length === 0) return null;
+  const tName = normText(targetName || "");
+  const tCode = normText(targetCode || "");
+  if (!tName && !tCode) return null;
+
+  const isDrawTarget = tName === "draw" || tName === "the draw";
+  if (isDrawTarget) {
+    return (
+      runners.find((r) => {
+        const rn = normText(r.nat);
+        return rn === "draw" || rn === "the draw";
+      }) || null
+    );
+  }
+
+  // Words common to 2+ runners in this market are non-distinguishing (e.g. "capitals" in Dubai vs Delhi Capitals)
+  const wordCounts = new Map();
+  for (const r of runners) {
+    const words = new Set(normText(r.nat).split(" ").filter((w) => w.length >= 3));
+    for (const w of words) {
+      wordCounts.set(w, (wordCounts.get(w) || 0) + 1);
+    }
+  }
+
+  let bestScore = 0;
+  let bestRunners = [];
+  for (const r of runners) {
+    const rn = normText(r.nat);
+    if (!rn || rn === "draw" || rn === "the draw") continue;
+
+    let score = 0;
+    if (tName && rn === tName) score = 100;
+    else if (tCode && rn === tCode) score = 95;
+    else if (tCode && tCode.length >= 2 && hasWholeToken(rn, tCode)) score = 90;
+    else if (tName && hasWholeToken(rn, tName)) score = 85;
+    else if (tName && rn.length >= 4 && hasWholeToken(tName, rn)) score = 80;
+    else if (tName) {
+      const rWords = rn
+        .split(" ")
+        .filter(
+          (w) =>
+            w.length >= 4 &&
+            !STOP_WORDS.has(w) &&
+            !GENERIC_TEAM_WORDS.has(w) &&
+            (wordCounts.get(w) || 0) === 1,
+        );
+      const tWords = new Set(tName.split(" ").filter(Boolean));
+      const matchedUnique = rWords.filter((w) => tWords.has(w));
+      if (matchedUnique.length > 0) score = 10 * matchedUnique.length;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestRunners = [r];
+    } else if (score > 0 && score === bestScore) {
+      bestRunners.push(r);
+    }
+  }
+
+  return bestScore > 0 && bestRunners.length === 1 ? bestRunners[0] : null;
 }
 
 function teamMatchesStrict(textNorm, team, otherTeam) {
@@ -159,10 +275,15 @@ function teamObjMatches(a, b) {
   if (!a || !b) return false;
   const aCode = normText(a.teamCode || a.code || "");
   const bCode = normText(b.teamCode || b.code || "");
-  if (aCode && bCode && aCode === bCode) return true;
+  if (aCode && bCode) return aCode === bCode;
   const aName = normText(a.teamName || a.name || a.team || "");
   const bName = normText(b.teamName || b.name || b.team || "");
-  if (aName && bName && teamMatches(aName, bName)) return true;
+  if (aName && bName) {
+    if (aName === bName) return true;
+    if (aName.length >= 4 && hasWholeToken(bName, aName)) return true;
+    if (bName.length >= 4 && hasWholeToken(aName, bName)) return true;
+    return teamMatches(aName, bName);
+  }
   if (aCode && bName && hasWholeToken(bName, aCode)) return true;
   if (bCode && aName && hasWholeToken(aName, bCode)) return true;
   return false;
@@ -389,11 +510,12 @@ class SportsResultService {
       const prevBat = rec.batters[bKey] || {};
       rec.batters[bKey] = {
         name: batter,
-        runs: prevBat.runs ?? 0,
+        runs: prevBat.hasFinalVerifiedRuns ? prevBat.runs : undefined,
         balls: prevBat.balls ?? 0,
         fours: prevBat.fours ?? 0,
         sixes: prevBat.sixes ?? 0,
         isOut: true,
+        hasFinalVerifiedRuns: Boolean(prevBat.hasFinalVerifiedRuns),
         inningsNumber: innNum,
       };
     }
@@ -508,36 +630,13 @@ class SportsResultService {
       }
     }
 
-    // Track disappeared markets as CLOSED_PENDING (never guess Cricket winners from odds!)
+    // Disappeared markets move strictly to CLOSED_PENDING (ZERO odds-based winner guessing!)
     for (const [mKey, mkt] of Object.entries(rec.markets)) {
       if (seenKeys.has(mKey) || mkt.result) continue;
       const missing = (rec.missingPollCount[mKey] || 0) + 1;
       rec.missingPollCount[mKey] = missing;
 
       if (missing >= 3 && !mkt.result) {
-        if (
-          Number(rec.etid) !== 4 &&
-          Array.isArray(mkt.lastOpenRunners) &&
-          mkt.lastOpenRunners.length >= 2 &&
-          missing >= 6
-        ) {
-          const activeFavs = mkt.lastOpenRunners
-            .filter((r) => r.back > 0)
-            .sort((a, b) => a.back - b.back);
-          const fav = activeFavs[0];
-          const second = activeFavs[1];
-          if (fav && fav.back <= 1.02 && (!second || second.back >= 25)) {
-            mkt.status = "DECLARED";
-            mkt.result = fav.nat;
-            mkt.resultSid = fav.sid;
-            mkt.finalOdds = fav.back;
-            mkt.declaredAt = new Date().toISOString();
-            mkt.source = "market_lifecycle";
-            mkt.evalVersion = EVAL_VERSION;
-            this.dirty = true;
-            continue;
-          }
-        }
         mkt.status = "CLOSED_PENDING";
       }
     }
@@ -671,7 +770,7 @@ class SportsResultService {
               this.dirty = true;
             }
 
-            if (r.matchStatus === "COMPLETED") {
+            if (r.matchStatus === "COMPLETED" || r.matchStatus === "ABANDONED") {
               this._closeWsTracker(id);
             }
           } catch (e) {}
@@ -680,7 +779,7 @@ class SportsResultService {
         ws.on("close", () => {
           if (tracker.closed) return;
           const r = this.matches.get(id);
-          if (!r || r.matchStatus === "COMPLETED") {
+          if (!r || r.matchStatus === "COMPLETED" || r.matchStatus === "ABANDONED") {
             this._closeWsTracker(id);
             return;
           }
@@ -712,31 +811,36 @@ class SportsResultService {
       }
 
       try {
-        const res = await axios.get(
-          `https://dzfytm4o128av.cloudfront.net/v1/events/${encodeURIComponent(id)}/bootstrap`,
-          {
-            headers: {
-              Accept: "application/json",
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
+        if (rec.cfSupported !== false) {
+          const res = await axios.get(
+            `https://dzfytm4o128av.cloudfront.net/v1/events/${encodeURIComponent(id)}/bootstrap`,
+            {
+              headers: {
+                Accept: "application/json",
+                "User-Agent":
+                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
+              },
+              httpsAgent: cfAgent,
+              timeout: 4500,
+              validateStatus: () => true,
             },
-            httpsAgent: cfAgent,
-            timeout: 4500,
-            validateStatus: () => true,
-          },
-        );
+          );
 
-        if (res.status === 200 && res.data?.score) {
-          this._ingestBootstrapScore(rec, res.data.score);
-          this.evaluateMarketsAgainstScorecard(rec);
-          rec.updatedAt = new Date().toISOString();
-          rec.updatedAtMs = Date.now();
-          this.dirty = true;
+          if (res.status === 200 && res.data?.score) {
+            rec.cfSupported = true;
+            this._ingestBootstrapScore(rec, res.data.score);
+            this.evaluateMarketsAgainstScorecard(rec);
+            rec.updatedAt = new Date().toISOString();
+            rec.updatedAtMs = Date.now();
+            this.dirty = true;
 
-          if (rec.cfEventUuid && rec.matchStatus !== "COMPLETED") {
-            this._connectWsTracker(id, rec.cfEventUuid);
-          } else if (rec.matchStatus === "COMPLETED") {
-            this._closeWsTracker(id);
+            if (rec.cfEventUuid && rec.matchStatus !== "COMPLETED" && rec.matchStatus !== "ABANDONED") {
+              this._connectWsTracker(id, rec.cfEventUuid);
+            } else if (rec.matchStatus === "COMPLETED" || rec.matchStatus === "ABANDONED") {
+              this._closeWsTracker(id);
+            }
+          } else if (res.status === 404) {
+            rec.cfSupported = false;
           }
         }
       } catch (e) {}
@@ -874,13 +978,15 @@ class SportsResultService {
         if (!b?.name) continue;
         const bKey = `${innNum}:${normText(b.name)}`;
         const prev = rec.batters[bKey];
+        const hasValidRuns = b.runs !== undefined && b.runs !== null;
         rec.batters[bKey] = {
           name: String(b.name).replace(/\u00a0/g, " ").trim(),
-          runs: Number(b.runs ?? prev?.runs ?? 0),
+          runs: hasValidRuns ? Number(b.runs) : prev?.runs,
           balls: Number(b.balls ?? prev?.balls ?? 0),
           fours: Number(b.fours ?? prev?.fours ?? 0),
           sixes: Number(b.sixes ?? prev?.sixes ?? 0),
           isOut: Boolean(b.dismissal || b.isOut || b.out || prev?.isOut),
+          hasFinalVerifiedRuns: hasValidRuns || Boolean(prev?.hasFinalVerifiedRuns),
           inningsNumber: innNum,
         };
       }
@@ -917,7 +1023,7 @@ class SportsResultService {
 
     // Record completed overs strictly tied to their exact inningsNumber & battingTeam
     const addCompletedOver = (ov) => {
-      if (!ov || !ov.overNumber) return;
+      if (!ov || !ov.overNumber || ov.isVoided || ov.isComplete === false) return;
       const inn = Number(ov.inningsNumber || activeInn);
       if (!inn || inn < 1) return;
       const ovNum = Number(ov.overNumber);
@@ -936,7 +1042,7 @@ class SportsResultService {
           overNumber: ovNum,
           cumulativeRuns: Number(ov.cumulativeRuns),
           cumulativeWickets: Number(ov.cumulativeWickets ?? 0),
-          overRuns: Number(ov.runs ?? 0),
+          overRuns: ov.runs !== undefined && ov.runs !== null ? Number(ov.runs) : null,
           team: ovTeamInfo.teamName || "",
           teamCode: ovTeamInfo.teamCode || "",
         };
@@ -952,13 +1058,15 @@ class SportsResultService {
         if (bat?.name) {
           const bKey = `${inn}:${normText(bat.name)}`;
           const prev = rec.batters[bKey];
+          const liveRuns = bat.runs !== undefined && bat.runs !== null ? Number(bat.runs) : prev?.runs;
           rec.batters[bKey] = {
             name: String(bat.name).replace(/\u00a0/g, " ").trim(),
-            runs: Math.max(Number(bat.runs ?? 0), prev?.runs ?? 0),
+            runs: liveRuns !== undefined ? Math.max(liveRuns, prev?.runs ?? 0) : prev?.runs,
             balls: Math.max(Number(bat.balls ?? 0), prev?.balls ?? 0),
             fours: Math.max(Number(bat.fours ?? 0), prev?.fours ?? 0),
             sixes: Math.max(Number(bat.sixes ?? 0), prev?.sixes ?? 0),
             isOut: Boolean(prev?.isOut),
+            hasFinalVerifiedRuns: Boolean(prev?.hasFinalVerifiedRuns),
             inningsNumber: inn,
           };
         }
@@ -992,13 +1100,18 @@ class SportsResultService {
         if (bat?.name) {
           const bKey = `${activeInn}:${normText(bat.name)}`;
           const prev = rec.batters[bKey];
+          const liveRuns = bat.runs !== undefined && bat.runs !== null ? Number(bat.runs) : prev?.runs;
+          const innDone = Boolean(rec.inningsTeams?.[activeInn]?.completed || rec.matchStatus === "COMPLETED");
           rec.batters[bKey] = {
             name: String(bat.name).replace(/\u00a0/g, " ").trim(),
-            runs: Number(bat.runs ?? prev?.runs ?? 0),
+            runs: liveRuns !== undefined ? liveRuns : prev?.runs,
             balls: Number(bat.balls ?? prev?.balls ?? 0),
             fours: Number(bat.fours ?? prev?.fours ?? 0),
             sixes: Number(bat.sixes ?? prev?.sixes ?? 0),
             isOut: Boolean(prev?.isOut),
+            hasFinalVerifiedRuns:
+              Boolean(prev?.hasFinalVerifiedRuns) ||
+              (innDone && !prev?.isOut && liveRuns !== undefined),
             inningsNumber: activeInn,
           };
         }
@@ -1017,17 +1130,41 @@ class SportsResultService {
         .toUpperCase()
         .trim();
 
+      const pid = sd.dismissal?.dismissedPlayerId ?? sd.dismissedPlayerId;
+      const pName =
+        (pid !== undefined && pid !== null && rec.playersById[pid]?.name) ||
+        rec.fowByKey[`${wInn}:${wNum}`]?.batter ||
+        "";
+
+      // Extract exact batter final runs from official dismissal commentary: "— BATTER 14(9)"
+      const commText = String(sd.commentary?.text || "");
+      const commMatch = commText.match(/[—–-]\s*([A-Za-z0-9 .'\u00a0-]+?)\s+(\d+)\((\d+)\)\s*$/);
+      if (commMatch && wInn > 0) {
+        const commBatter = commMatch[1].replace(/\u00a0/g, " ").trim();
+        const commRuns = Number(commMatch[2]);
+        const commBalls = Number(commMatch[3]);
+        if (!pName || playerNameMatches(pName, commBatter)) {
+          const finalName = pName || commBatter;
+          const bKey = `${wInn}:${normText(finalName)}`;
+          const prev = rec.batters[bKey] || {};
+          rec.batters[bKey] = {
+            name: finalName,
+            runs: commRuns,
+            balls: commBalls,
+            fours: prev.fours ?? 0,
+            sixes: prev.sixes ?? 0,
+            isOut: true,
+            hasFinalVerifiedRuns: true,
+            inningsNumber: wInn,
+          };
+        }
+      }
+
       if (wInn > 0 && wNum > 0 && rawType) {
         const isCaught =
           CAUGHT_WICKET_TYPES.has(rawType) || rawType.startsWith("CAUGHT");
         const isKnownNonCaught = NON_CAUGHT_WICKET_TYPES.has(rawType);
         const knownType = isCaught || isKnownNonCaught;
-
-        const pid = sd.dismissal?.dismissedPlayerId ?? sd.dismissedPlayerId;
-        const pName =
-          (pid !== undefined && pid !== null && rec.playersById[pid]?.name) ||
-          rec.fowByKey[`${wInn}:${wNum}`]?.batter ||
-          "";
 
         rec.wicketDismissals[`${wInn}:${wNum}`] = {
           inningsNumber: wInn,
@@ -1037,30 +1174,64 @@ class SportsResultService {
           knownType,
           dismissedPlayerId: pid ?? null,
           batter: pName,
-          commentary: sd.commentary?.text || "",
+          commentary: commText,
           recordedAt: new Date().toISOString(),
         };
       }
     }
 
-    // Final winner / result
+    // Final winner / result / draw / tie / abandoned
     const winnerRaw =
       cs.winner?.name ||
       cs.winner ||
       sd.winner?.name ||
       ev.match?.winner?.name ||
       null;
-    const resText = cs.resultText || cs.result || sd.resultText || null;
-    if (winnerRaw) {
-      rec.winner =
-        typeof winnerRaw === "object"
-          ? winnerRaw.name || winnerRaw.code
-          : String(winnerRaw);
-      rec.matchStatus = "COMPLETED";
+    const csResCode = String(cs.result || "").toUpperCase().trim();
+    const resTextRaw = cs.resultText || cs.result || sd.resultText || null;
+    const resTextStr = resTextRaw
+      ? typeof resTextRaw === "object"
+        ? JSON.stringify(resTextRaw)
+        : String(resTextRaw)
+      : "";
+
+    if (resTextRaw) {
+      rec.resultText = resTextStr;
     }
-    if (resText) {
-      rec.resultText =
-        typeof resText === "object" ? JSON.stringify(resText) : String(resText);
+
+    const isAbandoned =
+      csResCode === "NO_RESULT" ||
+      csResCode === "ABANDONED" ||
+      csResCode === "CANCELLED" ||
+      /\b(?:abandoned|no\s*result|washed\s*out|cancelled)\b/i.test(resTextStr);
+
+    if (isAbandoned) {
+      rec.matchStatus = "ABANDONED";
+      rec.winner = null;
+      rec.winnerCode = null;
+    } else if (winnerRaw) {
+      const resolvedW = this._resolveTeamInfo(
+        rec,
+        winnerRaw,
+        typeof winnerRaw === "object" ? winnerRaw.code : undefined,
+      );
+      rec.winner = resolvedW.teamName || (typeof winnerRaw === "object" ? winnerRaw.name || winnerRaw.code : String(winnerRaw));
+      rec.winnerCode = resolvedW.teamCode || (typeof winnerRaw === "object" ? winnerRaw.code || null : null);
+      rec.matchStatus = "COMPLETED";
+    } else if (
+      rec.matchStatus === "COMPLETED" &&
+      (csResCode === "DRAW" || /\bmatch\s+drawn\b|\bdrawn\b/i.test(resTextStr))
+    ) {
+      rec.winner = "Draw";
+      rec.winnerCode = null;
+    }
+
+    if (
+      Boolean(cs.superOverNumber) ||
+      csResCode === "TIE" ||
+      /\btied\b|\bmatch\s+tie\b|\bsuper\s*over\b/i.test(resTextStr)
+    ) {
+      rec.isTied = true;
     }
   }
 
@@ -1112,7 +1283,8 @@ class SportsResultService {
 
     const innPrefixMatch = rawStr.match(/\b(\d+)(?:st|nd|rd|th)?\s*inn(?:ings?)?\b/i);
     const explicitInn = innPrefixMatch ? Number(innPrefixMatch[1]) : null;
-    const hasTrailing2 = /(?:^|\s)2\s*$/.test(textNorm);
+    const textForTrailing2 = textNorm.replace(/\s+adv$/i, "").trim();
+    const hasTrailing2 = /(?:^|\s)2\s*$/.test(textForTrailing2);
 
     const { team: matchedTeam, isPairedVs } = this.resolveMarketTeam(rec, marketName);
 
@@ -1177,15 +1349,28 @@ class SportsResultService {
 
       // 1. MATCH_ODDS / Bookmaker / Bookmaker 2 winner
       if (
-        ["match_odds", "bookmaker", "bookmaker 2", "match winner"].includes(
-          nameLower,
-        ) ||
+        [
+          "match odds",
+          "match_odds",
+          "bookmaker",
+          "bookmaker 2",
+          "match winner",
+          "match result",
+          "winner",
+        ].includes(nameLower) ||
         (gtype === "match1" && /bookmaker/i.test(mkt.mname))
       ) {
-        if (rec.winner) {
-          const matchedRunner = (mkt.runners || []).find((r) =>
-            teamMatches(r.nat, rec.winner),
+        if (rec.winner && rec.matchStatus !== "ABANDONED") {
+          const runners = mkt.runners || [];
+          const matchedRunner = findMatchingRunner(
+            runners,
+            rec.winner,
+            rec.winnerCode,
           );
+          if (runners.length >= 2 && !matchedRunner) {
+            // Never declare ambiguous or unmatched multi-runner market!
+            continue;
+          }
           mkt.status = "DECLARED";
           mkt.result = matchedRunner ? matchedRunner.nat : rec.winner;
           mkt.resultSid = matchedRunner?.sid || null;
@@ -1198,10 +1383,19 @@ class SportsResultService {
 
       // 2. Tied Match
       if (nameLower === "tied match") {
-        if (rec.matchStatus === "COMPLETED" && (rec.winner || rec.resultText)) {
+        if (
+          rec.matchStatus === "COMPLETED" &&
+          (rec.winner || rec.resultText || rec.isTied)
+        ) {
           const isTie =
-            /\btie\b|\btied\b/i.test(String(rec.winner || "")) ||
-            /\btie\b|\btied\b/i.test(String(rec.resultText || ""));
+            Boolean(rec.isTied) ||
+            (/\btie\b|\btied\b|\bsuper\s*over\b/i.test(
+              String(rec.winner || ""),
+            ) &&
+              !/\bdraw\b/i.test(String(rec.winner || ""))) ||
+            /\btied\b|\bmatch\s+tie\b|\bsuper\s*over\b/i.test(
+              String(rec.resultText || ""),
+            );
           mkt.status = "DECLARED";
           mkt.result = isTie ? "YES" : "NO";
           mkt.declaredAt = nowIso;
@@ -1219,14 +1413,15 @@ class SportsResultService {
       ) {
         if (rec.toss?.winner) {
           if (mkt.runners?.length) {
-            const matched = mkt.runners.find(
-              (r) =>
-                teamMatches(r.nat, rec.toss.winner) ||
-                (rec.toss.winnerCode && teamMatches(r.nat, rec.toss.winnerCode)),
+            const matched = findMatchingRunner(
+              mkt.runners,
+              rec.toss.winner,
+              rec.toss.winnerCode,
             );
+            if (!matched) continue;
             mkt.status = "DECLARED";
-            mkt.result = matched ? matched.nat : rec.toss.winner;
-            mkt.resultSid = matched?.sid || null;
+            mkt.result = matched.nat;
+            mkt.resultSid = matched.sid || null;
             mkt.declaredAt = nowIso;
             mkt.source = "scorecard";
             mkt.evalVersion = EVAL_VERSION;
@@ -1234,12 +1429,10 @@ class SportsResultService {
             const { team: marketTeam } = this.resolveMarketTeam(rec, mkt.mname);
             const teamPart = mkt.mname.replace(/will win toss/i, "").trim();
             if (marketTeam) {
-              const won =
-                teamMatches(marketTeam.name || "", rec.toss.winner) ||
-                (marketTeam.code &&
-                  rec.toss.winnerCode &&
-                  normText(marketTeam.code) === normText(rec.toss.winnerCode)) ||
-                teamMatches(marketTeam.code || "", rec.toss.winner);
+              const won = teamObjMatches(marketTeam, {
+                teamName: rec.toss.winner,
+                teamCode: rec.toss.winnerCode,
+              });
               mkt.status = "DECLARED";
               mkt.result = won ? "YES" : "NO";
               mkt.declaredAt = nowIso;
@@ -1248,7 +1441,8 @@ class SportsResultService {
             } else if (teamPart) {
               const won =
                 teamMatches(teamPart, rec.toss.winner) ||
-                (rec.toss.winnerCode && teamMatches(teamPart, rec.toss.winnerCode));
+                (rec.toss.winnerCode &&
+                  hasWholeToken(normText(teamPart), normText(rec.toss.winnerCode)));
               mkt.status = "DECLARED";
               mkt.result = won ? "YES" : "NO";
               mkt.declaredAt = nowIso;
@@ -1384,8 +1578,11 @@ class SportsResultService {
               continue;
             }
 
-            const isOnly = /^only\s+/i.test(rawLower);
+            const isOnly = /\bonly\b/i.test(rawLower);
             const val = isOnly ? ovData.overRuns : ovData.cumulativeRuns;
+            if (val === null || val === undefined || !Number.isFinite(val)) {
+              continue;
+            }
 
             if (gtype === "oddeven" || /\bodd\s*even\b/i.test(rawLower)) {
               mkt.status = "DECLARED";
@@ -1541,7 +1738,7 @@ class SportsResultService {
           }
         }
 
-        if (chosen) {
+        if (chosen && chosen.hasFinalVerifiedRuns && chosen.runs !== undefined && chosen.runs !== null) {
           const innDone = Boolean(
             rec.inningsTeams?.[chosen.inningsNumber]?.completed,
           );
@@ -1627,6 +1824,23 @@ class SportsResultService {
     return rec ? this.formatMatchOutput(rec) : null;
   }
 
+  getPendingCricketGmids(limit = 10) {
+    const cutoff = Date.now() - 6 * 60 * 60 * 1000;
+    return Array.from(this.matches.values())
+      .filter(
+        (m) =>
+          Number(m.etid) === 4 &&
+          /^\d+$/.test(String(m.gmid)) &&
+          m.matchStatus !== "COMPLETED" &&
+          m.matchStatus !== "ABANDONED" &&
+          (m.updatedAtMs || 0) >= cutoff &&
+          Object.keys(m.markets || {}).length > 0,
+      )
+      .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
+      .slice(0, limit)
+      .map((m) => String(m.gmid));
+  }
+
   getAllResults({ etid, gmid, status, limit = 100 } = {}) {
     let list = Array.from(this.matches.values());
     if (etid) list = list.filter((m) => Number(m.etid) === Number(etid));
@@ -1642,6 +1856,129 @@ class SportsResultService {
       );
     }
     return formatted.slice(0, Math.min(Number(limit) || 100, 300));
+  }
+
+  /**
+   * Ingest dimclscore Socket.IO snapshots for Virtual Cricket T10 (iscc=2, scard=1).
+   * Strictly records only exact whole-over (.0) completions and consecutive-over deltas.
+   */
+  ingestDimclSummary(gmid, summary, etid = 4) {
+    if (!gmid || !summary || typeof summary !== "object") return;
+    const payload =
+      summary.data && typeof summary.data === "object" ? summary.data : summary;
+    if (!payload.spnnation1 || !payload.spnnation2) return;
+
+    const rec = this.ensureMatchRecord(String(gmid), etid);
+    const t1 = {
+      name: String(payload.spnnation1).trim(),
+      code: String(payload.spnnation1).trim(),
+    };
+    const t2 = {
+      name: String(payload.spnnation2).trim(),
+      code: String(payload.spnnation2).trim(),
+    };
+    rec.teams = rec.teams || { home: t1, away: t2 };
+    if (!rec.eventName || rec.eventName.startsWith("Match ")) {
+      rec.eventName = `${t1.name} v ${t2.name}`;
+    }
+
+    const parseSpn = (str) => {
+      const m = String(str || "").match(/^(\d+)-(\d+)\s*\((\d+)\.(\d+)\)/);
+      if (!m) return null;
+      return {
+        runs: Number(m[1]),
+        wickets: Number(m[2]),
+        oversInt: Number(m[3]),
+        ballsInOver: Number(m[4]),
+      };
+    };
+
+    const s1 = parseSpn(payload.score1);
+    const s2 = parseSpn(payload.score2);
+    const s1Started = Boolean(s1 && (s1.oversInt > 0 || s1.ballsInOver > 0));
+    const s2Started = Boolean(s2 && (s2.oversInt > 0 || s2.ballsInOver > 0));
+
+    let inn1Team = rec.inningsTeams?.[1] || null;
+    if (!inn1Team) {
+      if (s1Started && !s2Started) {
+        this._upsertInningsTeam(rec, 1, { teamName: t1.name, teamCode: t1.code });
+        inn1Team = rec.inningsTeams[1];
+      } else if (s2Started && !s1Started) {
+        this._upsertInningsTeam(rec, 1, { teamName: t2.name, teamCode: t2.code });
+        inn1Team = rec.inningsTeams[1];
+      }
+    }
+
+    if (inn1Team) {
+      const t1IsInn1 = teamObjMatches(inn1Team, t1);
+      const inn1Side = t1IsInn1 ? { info: t1, sc: s1 } : { info: t2, sc: s2 };
+      const inn2Side = t1IsInn1 ? { info: t2, sc: s2 } : { info: t1, sc: s1 };
+
+      const recordSide = (innNum, side) => {
+        if (!side.sc || (side.sc.oversInt === 0 && side.sc.ballsInOver === 0)) return;
+        const tInfo = { teamName: side.info.name, teamCode: side.info.code };
+        const done =
+          innNum === 1
+            ? inn2Side.sc && (inn2Side.sc.oversInt > 0 || inn2Side.sc.ballsInOver > 0)
+            : String(payload.isfinished) === "1";
+
+        this._upsertInningsTeam(rec, innNum, tInfo, {
+          runs: side.sc.runs,
+          wickets: side.sc.wickets,
+          overs: `${side.sc.oversInt}.${side.sc.ballsInOver}`,
+          completed: Boolean(done),
+        });
+
+        if (side.sc.ballsInOver === 0 && side.sc.oversInt >= 1) {
+          const ovNum = side.sc.oversInt;
+          const prevOv = rec.oversCompleted[`${innNum}:${ovNum - 1}`];
+          const exactOverRuns =
+            ovNum === 1
+              ? side.sc.runs
+              : prevOv && Number.isFinite(prevOv.cumulativeRuns)
+                ? side.sc.runs - prevOv.cumulativeRuns
+                : null;
+          rec.oversCompleted[`${innNum}:${ovNum}`] = {
+            inningsNumber: innNum,
+            overNumber: ovNum,
+            cumulativeRuns: side.sc.runs,
+            cumulativeWickets: side.sc.wickets,
+            overRuns: exactOverRuns,
+            team: tInfo.teamName,
+            teamCode: tInfo.teamCode,
+          };
+        }
+      };
+
+      recordSide(1, inn1Side);
+      recordSide(2, inn2Side);
+    }
+
+    if (String(payload.isfinished) === "1") {
+      rec.matchStatus = "COMPLETED";
+      const msg = String(payload.spnmessage || "").trim();
+      if (msg) {
+        rec.resultText = msg;
+        if (/\b(?:abandoned|no\s*result|cancelled)\b/i.test(msg)) {
+          rec.matchStatus = "ABANDONED";
+          rec.winner = null;
+        } else if (/\bwon\b/i.test(msg)) {
+          const matched = findMatchingRunner(
+            [{ nat: t1.name }, { nat: t2.name }],
+            msg,
+          );
+          if (matched) {
+            rec.winner = matched.nat;
+            rec.winnerCode = matched.nat;
+          }
+        }
+      }
+    }
+
+    this.evaluateMarketsAgainstScorecard(rec);
+    rec.updatedAt = new Date().toISOString();
+    rec.updatedAtMs = Date.now();
+    this.dirty = true;
   }
 }
 

@@ -22,6 +22,7 @@ const upstreamAgent = new https.Agent({
 // Shared dimclscore Socket.IO client state for scard=1 (virtual/e-cricket & legacy)
 const dimclCache = new Map(); // `${providerId}:${eventId}` -> { summary, ts }
 const dimclSubs = new Map(); // `${providerId}:${eventId}` -> { eventId, providerId, lastAccess, waiters: [] }
+const dimclEventToMatch = new Map(); // `${providerId}:${eventId}` -> { gmid, etid }
 let dimclWs = null;
 let dimclConnected = false;
 let dimclPingTimer = null;
@@ -70,6 +71,10 @@ function ensureDimclSocket() {
             const key = `${payload.providerId}:${payload.eventId}`;
             const sum = payload.summary;
             dimclCache.set(key, { summary: sum, ts: Date.now() });
+            const mapped = dimclEventToMatch.get(key) || { gmid: payload.eventId, etid: 4 };
+            try {
+              sportsResultService.ingestDimclSummary(mapped.gmid, sum, mapped.etid);
+            } catch (e) {}
             const sub = dimclSubs.get(key);
             if (sub && sub.waiters.length > 0) {
               const ws = sub.waiters.splice(0, sub.waiters.length);
@@ -819,8 +824,12 @@ module.exports = function (syncEngine) {
         };
       } else if ((scardVal === 1 || isccVal === 4) && oldgmidVal) {
         const providerId = isccVal === 4 ? "7" : "1";
+        dimclEventToMatch.set(`${providerId}:${oldgmidVal}`, { gmid: strGmid, etid: numEtid });
         const snap = await getDimclScoreSnapshot(oldgmidVal, providerId, 2000);
         if (snap) {
+          try {
+            sportsResultService.ingestDimclSummary(strGmid, snap, numEtid);
+          } catch (e) {}
           if (providerId === "7" || snap.teams) {
             scoreboard = {
               gmid: strGmid,

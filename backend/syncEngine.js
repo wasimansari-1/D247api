@@ -2910,6 +2910,15 @@ class D247SyncEngine {
           .filter((e) => e.inPlay && [4, 2, 1].includes(Number(e.etid)) && e.gmid && /^\d+$/.test(String(e.gmid)))
           .slice(0, 30);
 
+        // Include finished/recently-disappeared Cricket matches so final winners & innings totals are captured
+        const seenLiveSet = new Set(liveTargets.map((x) => String(x.gmid)));
+        for (const pendingGmid of sportsResultService.getPendingCricketGmids(10)) {
+          if (!seenLiveSet.has(pendingGmid)) {
+            liveTargets.push({ gmid: pendingGmid, etid: 4 });
+            seenLiveSet.add(pendingGmid);
+          }
+        }
+
         for (let i = 0; i < liveTargets.length; i += 6) {
           const batch = liveTargets.slice(i, i + 6);
           await Promise.allSettled(
