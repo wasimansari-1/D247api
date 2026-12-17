@@ -2297,8 +2297,9 @@ class D247SyncEngine {
             yesOdds: yesRate || 100,
             status: isSuspended ? "SUSPENDED" : "ACTIVE",
             suspended: isSuspended,
-            max: f.max || m.max || 100000,
-            min: f.min || m.min || 100,
+            max: f.max ?? m.max ?? 0,
+            min: f.min ?? m.min ?? 0,
+            maxb: f.maxb ?? m.maxb ?? 0,
           });
         }
 
@@ -2307,9 +2308,11 @@ class D247SyncEngine {
             marketId: String(m.mid || `${gmid}_fancy_${mIdx}`),
             marketName: m.mname || "Fancy",
             marketType: "fancy",
+            gtype: m.gtype || "fancy",
             status: m.status,
-            min: m.min || 100,
-            max: m.max || 100000,
+            min: m.min ?? 0,
+            max: m.max ?? 0,
+            maxb: m.maxb ?? 0,
             rem: m.rem || "",
             fancyList,
           });
@@ -2342,8 +2345,9 @@ class D247SyncEngine {
             lay: layRate,
             status: isSuspended ? "SUSPENDED" : "ACTIVE",
             suspended: isSuspended,
-            min: f.min || 100,
-            max: f.max || 10000,
+            min: f.min ?? m.min ?? 0,
+            max: f.max ?? m.max ?? 0,
+            maxb: f.maxb ?? m.maxb ?? 0,
             rem: f.rem || "",
           });
         }
@@ -2353,9 +2357,11 @@ class D247SyncEngine {
             marketId: String(m.mid || `${gmid}_fancy1_${mIdx}`),
             marketName: m.mname || "Fancy1",
             marketType: "fancy1",
+            gtype: m.gtype || "fancy1",
             status: m.status,
-            min: m.min || 100,
-            max: m.max || 10000,
+            min: m.min ?? 0,
+            max: m.max ?? 0,
+            maxb: m.maxb ?? 0,
             rem: m.rem || "",
             fancy1List,
             fancyList: fancy1List,
@@ -2447,6 +2453,9 @@ class D247SyncEngine {
               lays: lays,
               status: isSuspended ? "SUSPENDED" : sec.gstatus || "ACTIVE",
               suspended: isSuspended,
+              min: sec.min ?? m.min ?? 0,
+              max: sec.max ?? m.max ?? 0,
+              maxb: sec.maxb ?? m.maxb ?? 0,
             });
           }
         }
@@ -2456,9 +2465,11 @@ class D247SyncEngine {
           marketId: String(m.mid || `${gmid}_${mIdx}`),
           marketName: m.mname || "Match Odds",
           marketType: m.mname === "MATCH_ODDS" ? "match_odds" : "normal",
+          gtype: m.gtype || "",
           status: Number(m.gscode) === 1 && hasActiveRunner ? "OPEN" : m.status,
-          min: m.min || 100,
-          max: m.max || 25000,
+          min: m.min ?? 0,
+          max: m.max ?? 0,
+          maxb: m.maxb ?? 0,
           rem: m.rem || "",
           runners,
         });
@@ -2604,8 +2615,9 @@ class D247SyncEngine {
               lays: [{ price: s.l || 0, size: s.ls || 0 }],
               status: isSuspended ? "SUSPENDED" : "ACTIVE",
               suspended: isSuspended,
-              min: s.min || 100,
-              max: s.max || 50000,
+              min: s.min ?? 0,
+              max: s.max ?? 0,
+              maxb: s.maxb ?? 0,
             };
           });
 
@@ -2615,8 +2627,9 @@ class D247SyncEngine {
               marketName: "Goal 2 - Goalscorer / Match Odds",
               marketType: "normal",
               status: raw.lt === 0 ? "SUSPENDED" : "OPEN",
-              min: 100,
-              max: 50000,
+              min: raw.min ?? 0,
+              max: raw.max ?? 0,
+              maxb: raw.maxb ?? 0,
               rem: raw.remark || "",
               runners: runners,
             },
@@ -2912,6 +2925,7 @@ class D247SyncEngine {
               }
               if (Number(m.etid) === 4) {
                 await sportsResultService.scrapeMatchScorecard(m.gmid, m.etid, m);
+                sportsResultService.ensureLiveTracker(m.gmid, Number(m.etid), m);
               }
             }),
           );
