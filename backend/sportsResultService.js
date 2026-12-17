@@ -327,11 +327,26 @@ class SportsResultService {
       away: { name: awayName, code: awayCode },
     };
 
-    // Toss result
+    // Toss result (fallback to toss.text if toss.winner object is null)
     if (sd.toss?.winner?.name || sd.toss?.text) {
+      let tWinner = sd.toss.winner?.name || null;
+      let tCode = sd.toss.winner?.code || null;
+      if (!tWinner && sd.toss.text) {
+        const tm = String(sd.toss.text).match(/^(.+?)\s+won\s+the\s+toss/i);
+        if (tm) {
+          tWinner = tm[1].trim();
+          if (teamMatches(tWinner, homeName)) {
+            tWinner = homeName || tWinner;
+            tCode = homeCode || tCode;
+          } else if (teamMatches(tWinner, awayName)) {
+            tWinner = awayName || tWinner;
+            tCode = awayCode || tCode;
+          }
+        }
+      }
       rec.toss = {
-        winner: sd.toss.winner?.name || null,
-        winnerCode: sd.toss.winner?.code || null,
+        winner: tWinner,
+        winnerCode: tCode,
         decision: sd.toss.decision || null,
         text: sd.toss.text || null,
       };

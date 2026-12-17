@@ -2288,6 +2288,8 @@ class D247SyncEngine {
             (yesOdds === 0 && noOdds === 0);
 
           fancyList.push({
+            sid: f.sid,
+            psid: f.psid ?? 0,
             title: f.nat,
             noRate: noOdds || 0,
             noOdds: noRate || 100,
@@ -2333,6 +2335,8 @@ class D247SyncEngine {
             (backRate === 0 && layRate === 0);
 
           fancy1List.push({
+            sid: f.sid,
+            psid: f.psid ?? 0,
             title: f.nat,
             back: backRate,
             lay: layRate,
