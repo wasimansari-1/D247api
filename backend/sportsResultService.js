@@ -652,6 +652,7 @@ class SportsResultService {
       fallOfWickets: rec.fallOfWickets || [],
       totalDeclaredMarkets: declaredMarkets.length,
       declaredMarkets,
+      results: declaredMarkets,
       pendingMarketsCount: activeOrPendingMarkets.length,
       pendingMarkets: activeOrPendingMarkets,
       updatedAt: rec.updatedAt,
