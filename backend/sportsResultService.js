@@ -559,8 +559,9 @@ class SportsResultService {
         }
       }
 
-      // 5. Fall of Wicket ("Fall of 1st Wicket", "1st wkt IND", skipping "bhav" and "meter")
-      const fowMatch = !isBhav && !nameLower.includes("meter") && nameLower.match(/(?:fall of\s*)?(\d+)(?:st|nd|rd|th)?\s*w(?:ic)?k(?:e)?t\b/);
+      // 5. Fall of Wicket ("Fall of 1st Wicket", "1st wkt NZ", skipping bhav/meter/boundaries/four/six/ball/dismissal-method markets)
+      const isNonRunWkt = /\b(?:boundaries|boundary|four|fours|six|sixes|ball|balls|caught|bowled|lbw|stumped|duck)\b/i.test(rawLower);
+      const fowMatch = !isBhav && !nameLower.includes("meter") && !isNonRunWkt && nameLower.match(/(?:fall of\s*)?(\d+)(?:st|nd|rd|th)?\s*w(?:ic)?k(?:e)?t\b/);
       if (fowMatch) {
         const wNum = Number(fowMatch[1]);
         const innNum = nameLower.includes("2nd") ? 2 : 1;
