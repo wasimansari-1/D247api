@@ -1923,8 +1923,33 @@ class SportsResultService {
     const curRoundId = t1.gmid || t1.oldgmid ? String(t1.gmid || t1.oldgmid) : rec.currentRoundId || null;
     rec.currentRoundId = curRoundId;
 
+    rec.superOverKnownMarkets = rec.superOverKnownMarkets || {};
+    rec.roundMarketsHistory = rec.roundMarketsHistory || {};
     if (t2.length > 0) {
       rec.superOverTemplateMarkets = t2;
+      const mergeMarketInto = (destMap, m) => {
+        const key = `${m.gtype || "match"}:${m.mname || "Market"}`;
+        const prevM = destMap[key] || { mid: String(m.mid || ""), mname: m.mname || "Market", gtype: m.gtype || "match", sectionMap: {} };
+        if (m.mid) prevM.mid = String(m.mid);
+        for (const s of Array.isArray(m.section) ? m.section : []) {
+          const sk = String(s.sid || normText(s.nat));
+          prevM.sectionMap[sk] = { sid: s.sid, nat: String(s.nat || "").trim() };
+        }
+        destMap[key] = prevM;
+      };
+      for (const m of t2) {
+        mergeMarketInto(rec.superOverKnownMarkets, m);
+        if (curRoundId) {
+          rec.roundMarketsHistory[curRoundId] = rec.roundMarketsHistory[curRoundId] || {};
+          mergeMarketInto(rec.roundMarketsHistory[curRoundId], m);
+        }
+      }
+      const histKeys = Object.keys(rec.roundMarketsHistory);
+      if (histKeys.length > 15) {
+        for (const oldK of histKeys.slice(0, histKeys.length - 15)) {
+          delete rec.roundMarketsHistory[oldK];
+        }
+      }
     }
 
     // Store pending live markets specifically for the active roundId
@@ -2024,7 +2049,16 @@ class SportsResultService {
         if (pm) rdescTotals[pm[1].trim().toUpperCase()] = Number(pm[2]);
       }
 
-      const templateList = rec.superOverTemplateMarkets || t2;
+      const sourceMap = rec.roundMarketsHistory?.[rid] || rec.superOverKnownMarkets || {};
+      const templateList =
+        Object.keys(sourceMap).length > 0
+          ? Object.values(sourceMap).map((x) => ({
+              mid: x.mid,
+              mname: x.mname,
+              gtype: x.gtype,
+              section: Object.values(x.sectionMap || {}),
+            }))
+          : rec.superOverTemplateMarkets || t2;
       const roundDeclared = [];
       const nowIso = new Date().toISOString();
 
