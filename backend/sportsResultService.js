@@ -536,7 +536,7 @@ class SportsResultService {
       const gtype = m.gtype || "match";
       const sections = Array.isArray(m.section) ? m.section : [];
 
-      if (["fancy", "fancy1", "oddeven", "cricketcasino"].includes(gtype)) {
+      if (["fancy", "fancy1", "oddeven"].includes(gtype)) {
         for (const s of sections) {
           const sKey = `${m.mid || gtype}:${s.sid || normText(s.nat)}`;
           seenKeys.add(sKey);
@@ -1536,7 +1536,7 @@ class SportsResultService {
       // Guards for numeric run / FOW evaluators
       const isBhav = /\bbhav\b/i.test(rawLower);
       const isNonRunProp =
-        /\b(?:boundaries|boundary|four|fours|six|sixes|ball|balls|dot|dots|wide|wides|noball|no ball|extra|extras|duck|partnership|maiden|hattrick|highest|man of the match|top batsman|top bowler|lunch|most)\b/i.test(
+        /\b(?:boundaries|boundary|four|fours|six|sixes|ball|balls|dot|dots|wide|wides|noball|no ball|extra|extras|duck|partnership|pship|maiden|hattrick|highest|high|low|top|most|largest|margin|cup|tournament|man of the match|top batsman|top bowler|lunch)\b/i.test(
           rawLower,
         );
       const isFractionalOver = /\d+\.\d+\s*overs?\b/i.test(rawLower);
@@ -1593,8 +1593,13 @@ class SportsResultService {
               mkt.evalVersion = EVAL_VERSION;
             } else if (gtype === "cricketcasino") {
               const digit = ((val % 10) + 10) % 10;
+              const targetLabel = `${digit} Number`;
+              const matchedDigitRunner = (mkt.runners || []).find(
+                (r) => normText(r.nat) === normText(targetLabel),
+              );
               mkt.status = "DECLARED";
-              mkt.result = `${digit} Number`;
+              mkt.result = matchedDigitRunner ? matchedDigitRunner.nat : targetLabel;
+              mkt.resultSid = matchedDigitRunner?.sid || null;
               mkt.numericScore = val;
               mkt.declaredAt = nowIso;
               mkt.source = "scorecard";
@@ -1638,8 +1643,13 @@ class SportsResultService {
             mkt.evalVersion = EVAL_VERSION;
           } else if (gtype === "cricketcasino") {
             const digit = ((val % 10) + 10) % 10;
+            const targetLabel = `${digit} Number`;
+            const matchedDigitRunner = (mkt.runners || []).find(
+              (r) => normText(r.nat) === normText(targetLabel),
+            );
             mkt.status = "DECLARED";
-            mkt.result = `${digit} Number`;
+            mkt.result = matchedDigitRunner ? matchedDigitRunner.nat : targetLabel;
+            mkt.resultSid = matchedDigitRunner?.sid || null;
             mkt.numericScore = val;
             mkt.declaredAt = nowIso;
             mkt.source = "scorecard";
@@ -1698,17 +1708,49 @@ class SportsResultService {
         continue;
       }
 
-      // 10. Individual Batter Runs / Meter ("P Salt run", "M Waseem run", "S Gill meter")
+      // 9b. Score More Runs (Player A Vs Player B)
+      const vsMatch = String(mkt.mname || "")
+        .replace(/\u00a0/g, " ")
+        .match(/score more runs\s*\(([^)]+?)\s+vs\s+([^)]+?)\)/i);
+      if (vsMatch) {
+        const findVerifiedBatter = (qName) => {
+          const cands = Object.values(rec.batters || []).filter(
+            (b) => playerNameMatches(b.name, qName) && b.hasFinalVerifiedRuns && b.runs !== undefined && b.runs !== null,
+          );
+          if (cands.length !== 1) return null;
+          const b = cands[0];
+          const innDone = Boolean(rec.inningsTeams?.[b.inningsNumber]?.completed || rec.matchStatus === "COMPLETED");
+          return b.isOut || innDone ? b : null;
+        };
+        const b1 = findVerifiedBatter(vsMatch[1].trim());
+        const b2 = findVerifiedBatter(vsMatch[2].trim());
+        if (b1 && b2 && b1.runs !== b2.runs) {
+          const winnerBatter = b1.runs > b2.runs ? b1.name : b2.name;
+          const matchedRunner = findMatchingRunner(mkt.runners || [], winnerBatter);
+          if (!mkt.runners?.length || matchedRunner) {
+            mkt.status = "DECLARED";
+            mkt.result = matchedRunner ? matchedRunner.nat : winnerBatter;
+            mkt.resultSid = matchedRunner?.sid || null;
+            mkt.declaredAt = nowIso;
+            mkt.source = "scorecard";
+            mkt.evalVersion = EVAL_VERSION;
+          }
+        }
+        continue;
+      }
+
+      // 10. Individual Batter Runs / Meter ("P Salt run", "M Waseem run", "S Dhawan run V adv", "S Gill meter")
       if (
-        /\s+(?:runs?|meter)(?:\s+2|\s+adv)*$/i.test(rawLower) &&
+        /\s+(?:runs?|meter)(?:\s+v|\s+2|\s+adv)*$/i.test(rawLower) &&
         !/\bover\b/i.test(rawLower) &&
         !/\bwin\b/i.test(rawLower)
       ) {
-        const wantSecondInn = /\s+2$/.test(rawLower);
+        const wantSecondInn = /\s+2(?:\s+adv)?$/.test(rawLower);
         const pName = String(mkt.mname || "")
           .replace(/\u00a0/g, " ")
-          .replace(/\s+2$/i, "")
           .replace(/\s+adv$/i, "")
+          .replace(/\s+v$/i, "")
+          .replace(/\s+2$/i, "")
           .replace(/\s+(?:runs?|meter)$/i, "")
           .trim();
 
