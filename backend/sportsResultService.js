@@ -16,7 +16,7 @@ const RESULTS_FILE = path.join(DATA_DIR, "sportsResults.json");
 const MAX_STORED_MATCHES = 300;
 const STALE_CUTOFF_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_ACTIVE_WS_TRACKERS = 25;
-const EVAL_VERSION = 3;
+const EVAL_VERSION = 4;
 
 const GENERIC_TEAM_WORDS = new Set([
   "united",
@@ -333,6 +333,10 @@ class SportsResultService {
     this.matches = new Map();
     this.inFlightScrape = new Map();
     this.wsTrackers = new Map();
+    this.dimclWs = null;
+    this.dimclConnected = false;
+    this.dimclPingTimer = null;
+    this.dimclSubs = new Map(); // `1:${gmid}` -> { gmid, etid, providerId }
     this.dirty = false;
     this.loadFromDisk();
 
@@ -536,7 +540,7 @@ class SportsResultService {
       const gtype = m.gtype || "match";
       const sections = Array.isArray(m.section) ? m.section : [];
 
-      if (["fancy", "fancy1", "oddeven"].includes(gtype)) {
+      if (["fancy", "fancy1", "oddeven", "meter"].includes(gtype)) {
         for (const s of sections) {
           const sKey = `${m.mid || gtype}:${s.sid || normText(s.nat)}`;
           seenKeys.add(sKey);
@@ -841,7 +845,25 @@ class SportsResultService {
             }
           } else if (res.status === 404) {
             rec.cfSupported = false;
+            if (
+              meta?.isVirtual ||
+              Number(meta?.scard) === 1 ||
+              [1, 2].includes(Number(meta?.iscc)) ||
+              /\b(?:t10|xi)\b/i.test(rec.eventName || "")
+            ) {
+              this.ensureDimclSubscription(id, Number(meta?.etid) || 4, "1");
+            }
           }
+        } else if (
+          rec.cfSupported === false &&
+          rec.matchStatus !== "COMPLETED" &&
+          rec.matchStatus !== "ABANDONED" &&
+          (meta?.isVirtual ||
+            Number(meta?.scard) === 1 ||
+            [1, 2].includes(Number(meta?.iscc)) ||
+            /\b(?:t10|xi)\b/i.test(rec.eventName || ""))
+        ) {
+          this.ensureDimclSubscription(id, Number(meta?.etid) || 4, "1");
         }
       } catch (e) {}
       return rec;
@@ -1617,14 +1639,25 @@ class SportsResultService {
         continue;
       }
 
-      // 8. Full Innings Odd-Even / Lambi / Runs Line (no specific over number)
+      // 8. Full Innings Odd-Even / Lambi / Runs Line / Innings Run (no specific over number)
+      const innTokenPos = rawLower.search(/\b\d+(?:st|nd|rd|th)?\s*inn(?:ings?)?\b/i);
+      const prefixBeforeInn = innTokenPos > 0 ? rawLower.slice(0, innTokenPos).trim() : "";
+      const prefixIsTeam =
+        !prefixBeforeInn ||
+        (() => {
+          const pr = this.resolveMarketTeam(rec, prefixBeforeInn);
+          return Boolean(pr.team || pr.isPairedVs);
+        })();
       const isFullInnMarket =
-        /\b\d+(?:st|nd|rd|th)?\s*inn(?:ings?)?\b/i.test(rawLower) &&
+        innTokenPos !== -1 &&
+        prefixIsTeam &&
         (/\blambi\b/i.test(rawLower) ||
           /\bodd\s*even\b/i.test(rawLower) ||
           /\bruns?\s*line\b/i.test(rawLower) ||
+          /\b\d+(?:st|nd|rd|th)?\s*inn(?:ings?)?\s+runs?(?:\s+(?:adv|[a-z0-9 ]+))?$/i.test(rawLower) ||
           gtype === "oddeven" ||
-          gtype === "cricketcasino");
+          gtype === "cricketcasino") &&
+        !/\bmakes?\b|\bfirst\b/i.test(rawLower);
       if (isFullInnMarket && !overNumMatch) {
         const innNum = this.resolveMarketInnings(rec, mkt.mname);
         const innTotal = innNum ? rec.inningsTotals?.[innNum] : null;
@@ -1739,19 +1772,25 @@ class SportsResultService {
         continue;
       }
 
-      // 10. Individual Batter Runs / Meter ("P Salt run", "M Waseem run", "S Dhawan run V adv", "S Gill meter")
+      // 10. Individual Batter Runs / Meter ("P Salt run", "A Markram 1st Inn run", "S Dhawan run V adv", "D Mitchell meter")
       if (
         /\s+(?:runs?|meter)(?:\s+v|\s+2|\s+adv)*$/i.test(rawLower) &&
         !/\bover\b/i.test(rawLower) &&
-        !/\bwin\b/i.test(rawLower)
+        !/\bwin\b/i.test(rawLower) &&
+        !/^\d+(?:st|nd|rd|th)?\s*inn(?:ings?)?\s+runs?\b/i.test(rawLower) &&
+        !/\bw(?:ic)?k(?:e)?t\b/i.test(rawLower)
       ) {
-        const wantSecondInn = /\s+2(?:\s+adv)?$/.test(rawLower);
+        const innHintMatch = rawLower.match(/\b(\d+)(?:st|nd|rd|th)?\s*inn(?:ings?)?\b/i);
+        const wantSecondInn =
+          /\s+2(?:\s+adv)?$/.test(rawLower) ||
+          (innHintMatch && Number(innHintMatch[1]) === 2);
         const pName = String(mkt.mname || "")
           .replace(/\u00a0/g, " ")
           .replace(/\s+adv$/i, "")
           .replace(/\s+v$/i, "")
           .replace(/\s+2$/i, "")
           .replace(/\s+(?:runs?|meter)$/i, "")
+          .replace(/\s+\d+(?:st|nd|rd|th)?\s*inn(?:ings?)?$/i, "")
           .trim();
 
         const candidates = Object.values(rec.batters || []).filter((b) =>
@@ -1939,6 +1978,8 @@ class SportsResultService {
     const s2 = parseSpn(payload.score2);
     const s1Started = Boolean(s1 && (s1.oversInt > 0 || s1.ballsInOver > 0));
     const s2Started = Boolean(s2 && (s2.oversInt > 0 || s2.ballsInOver > 0));
+    const active1 = String(payload.activenation1) === "1";
+    const active2 = String(payload.activenation2) === "1";
 
     let inn1Team = rec.inningsTeams?.[1] || null;
     if (!inn1Team) {
@@ -1948,21 +1989,41 @@ class SportsResultService {
       } else if (s2Started && !s1Started) {
         this._upsertInningsTeam(rec, 1, { teamName: t2.name, teamCode: t2.code });
         inn1Team = rec.inningsTeams[1];
+      } else if (s1Started && s2Started) {
+        // When both started, whoever is NOT currently active batted 1st
+        if (active2 && !active1) {
+          this._upsertInningsTeam(rec, 1, { teamName: t1.name, teamCode: t1.code });
+          inn1Team = rec.inningsTeams[1];
+        } else if (active1 && !active2) {
+          this._upsertInningsTeam(rec, 1, { teamName: t2.name, teamCode: t2.code });
+          inn1Team = rec.inningsTeams[1];
+        }
       }
     }
 
     if (inn1Team) {
       const t1IsInn1 = teamObjMatches(inn1Team, t1);
-      const inn1Side = t1IsInn1 ? { info: t1, sc: s1 } : { info: t2, sc: s2 };
-      const inn2Side = t1IsInn1 ? { info: t2, sc: s2 } : { info: t1, sc: s1 };
+      const inn1Side = t1IsInn1
+        ? { info: t1, sc: s1, active: active1 }
+        : { info: t2, sc: s2, active: active2 };
+      const inn2Side = t1IsInn1
+        ? { info: t2, sc: s2, active: active2 }
+        : { info: t1, sc: s1, active: active1 };
+
+      const msg = String(payload.spnmessage || "").trim();
+      const hasWonMsg =
+        /\bwon\s+(?:the\s+match|by)\b/i.test(msg) &&
+        !/\b(?:need|needed|require|required|to\s+win)\b/i.test(msg);
+      const matchFinished = String(payload.isfinished) === "1" || hasWonMsg;
 
       const recordSide = (innNum, side) => {
         if (!side.sc || (side.sc.oversInt === 0 && side.sc.ballsInOver === 0)) return;
         const tInfo = { teamName: side.info.name, teamCode: side.info.code };
         const done =
           innNum === 1
-            ? inn2Side.sc && (inn2Side.sc.oversInt > 0 || inn2Side.sc.ballsInOver > 0)
-            : String(payload.isfinished) === "1";
+            ? (inn2Side.sc && (inn2Side.sc.oversInt > 0 || inn2Side.sc.ballsInOver > 0)) ||
+              (active2 !== active1 && !side.active)
+            : matchFinished;
 
         this._upsertInningsTeam(rec, innNum, tInfo, {
           runs: side.sc.runs,
@@ -1994,26 +2055,27 @@ class SportsResultService {
 
       recordSide(1, inn1Side);
       recordSide(2, inn2Side);
-    }
 
-    if (String(payload.isfinished) === "1") {
-      rec.matchStatus = "COMPLETED";
-      const msg = String(payload.spnmessage || "").trim();
-      if (msg) {
-        rec.resultText = msg;
-        if (/\b(?:abandoned|no\s*result|cancelled)\b/i.test(msg)) {
-          rec.matchStatus = "ABANDONED";
-          rec.winner = null;
-        } else if (/\bwon\b/i.test(msg)) {
-          const matched = findMatchingRunner(
-            [{ nat: t1.name }, { nat: t2.name }],
-            msg,
-          );
-          if (matched) {
-            rec.winner = matched.nat;
-            rec.winnerCode = matched.nat;
+      if (matchFinished) {
+        rec.matchStatus = "COMPLETED";
+        if (msg) {
+          rec.resultText = msg;
+          if (/\b(?:abandoned|no\s*result|cancelled)\b/i.test(msg)) {
+            rec.matchStatus = "ABANDONED";
+            rec.winner = null;
+          } else if (/\bwon\b/i.test(msg)) {
+            const matched = findMatchingRunner(
+              [{ nat: t1.name }, { nat: t2.name }],
+              msg,
+            );
+            if (matched) {
+              rec.winner = matched.nat;
+              rec.winnerCode = matched.nat;
+            }
           }
         }
+      } else {
+        rec.matchStatus = "LIVE";
       }
     }
 
@@ -2021,6 +2083,111 @@ class SportsResultService {
     rec.updatedAt = new Date().toISOString();
     rec.updatedAtMs = Date.now();
     this.dirty = true;
+  }
+
+  ensureDimclSubscription(gmid, etid = 4, providerId = "1") {
+    const id = String(gmid);
+    const key = `${providerId}:${id}`;
+    if (!this.dimclSubs.has(key)) {
+      if (this.dimclSubs.size >= 25) {
+        for (const [k, s] of this.dimclSubs.entries()) {
+          const r = this.matches.get(s.gmid);
+          if (!r || r.matchStatus === "COMPLETED" || r.matchStatus === "ABANDONED") {
+            this.dimclSubs.delete(k);
+          }
+        }
+      }
+      if (this.dimclSubs.size >= 25) return;
+      this.dimclSubs.set(key, { gmid: id, etid, providerId });
+    }
+
+    if (
+      !this.dimclWs ||
+      (this.dimclWs.readyState !== WebSocket.OPEN &&
+        this.dimclWs.readyState !== WebSocket.CONNECTING)
+    ) {
+      try {
+        this.dimclWs = new WebSocket(
+          "wss://dimclscore.external247services.com/socket.io/?EIO=4&transport=websocket",
+        );
+        this.dimclWs.on("message", (raw) => {
+          const msg = String(raw || "");
+          if (msg.startsWith("0")) {
+            let pingMs = 25000;
+            try {
+              const hs = JSON.parse(msg.slice(1));
+              if (hs?.pingInterval) pingMs = hs.pingInterval;
+            } catch (e) {}
+            if (this.dimclPingTimer) clearInterval(this.dimclPingTimer);
+            this.dimclPingTimer = setInterval(() => {
+              try {
+                if (this.dimclWs?.readyState === WebSocket.OPEN) this.dimclWs.send("3");
+              } catch (e) {}
+            }, pingMs);
+            try {
+              this.dimclWs.send("40");
+            } catch (e) {}
+            return;
+          }
+          if (msg.startsWith("40")) {
+            this.dimclConnected = true;
+            for (const sub of this.dimclSubs.values()) {
+              try {
+                this.dimclWs.send(
+                  "42" +
+                    JSON.stringify([
+                      "subscribe_event",
+                      { eventId: sub.gmid, providerId: sub.providerId },
+                    ]),
+                );
+              } catch (e) {}
+            }
+            return;
+          }
+          if (msg === "2") {
+            try {
+              this.dimclWs.send("3");
+            } catch (e) {}
+            return;
+          }
+          if (msg.startsWith("42")) {
+            try {
+              const parsed = JSON.parse(msg.slice(2));
+              if (!Array.isArray(parsed)) return;
+              const [evName, payload] = parsed;
+              if (
+                (evName === "summary_snapshot" || evName === "summary_update") &&
+                payload?.summary &&
+                payload?.eventId
+              ) {
+                const sub = this.dimclSubs.get(`${payload.providerId || "1"}:${payload.eventId}`);
+                this.ingestDimclSummary(payload.eventId, payload.summary, sub?.etid || 4);
+              }
+            } catch (e) {}
+          }
+        });
+        const cleanup = () => {
+          this.dimclConnected = false;
+          if (this.dimclPingTimer) {
+            clearInterval(this.dimclPingTimer);
+            this.dimclPingTimer = null;
+          }
+          this.dimclWs = null;
+        };
+        this.dimclWs.on("close", cleanup);
+        this.dimclWs.on("error", cleanup);
+      } catch (e) {}
+    } else if (this.dimclConnected && this.dimclWs?.readyState === WebSocket.OPEN) {
+      try {
+        this.dimclWs.send(
+          "42" +
+            JSON.stringify([
+              "subscribe_event",
+              { eventId: id, providerId: String(providerId) },
+            ]),
+        );
+      } catch (e) {}
+    }
   }
 }
 
