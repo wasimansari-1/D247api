@@ -1119,7 +1119,7 @@ class D247SyncEngine {
     const targetSlug = CASINO_SLUG_MAP[sLow] || slug;
 
     const cached = this.casinoResultsCache.get(targetSlug);
-    if (cached && Date.now() - cached.fetchedAt < 2500) {
+    if (cached && Date.now() - cached.fetchedAt < 250) {
       return cached.data;
     }
 

@@ -577,7 +577,7 @@ module.exports = function (syncEngine) {
     const rawType = req.params.gType || req.query?.gType || req.query?.type || req.body?.gType || req.body?.type || "teen20";
     const targetSlug = resolveSlug(rawType);
 
-    const data = await runHotLive(`lastresults:${targetSlug}`, 1000, 1000, async () => {
+    const data = await runHotLive(`lastresults:${targetSlug}`, 250, 300, async () => {
       const up = await syncEngine.executeUpstream("/casino/lastresults", { gType: targetSlug, type: targetSlug, ismob: 1 });
       return up?.data || null;
     });
