@@ -80,22 +80,38 @@ module.exports = function(syncEngine) {
 
       try {
         const streamData = await syncEngine.getSportsTvUrl(gmid, etid, clientIp);
+        if (!streamData || streamData.available === false || !streamData.streamUrl) {
+          return res.status(404).json({
+            success: false,
+            available: false,
+            gmid,
+            etid,
+            provider: streamData?.provider || null,
+            streamUrl: null,
+            scoreboardUrl: streamData?.scoreboardUrl || `/api/sports/scorecard/${gmid}`,
+            message: streamData?.message || 'No authorized Sports TV stream configured.',
+            sources: []
+          });
+        }
         return res.json({
           success: true,
+          available: true,
+          provider: streamData.provider || 'official',
           gmid,
           etid,
           streamUrl: streamData.streamUrl,
-          sources: streamData.sources
+          sources: streamData.sources || []
         });
       } catch (err) {
-        return res.json({
-          success: true,
+        return res.status(502).json({
+          success: false,
+          available: false,
           gmid,
           etid,
-          streamUrl: `https://playg3.external247services.com/live/${gmid}`,
-          sources: [
-            { name: 'External 247 Live Hub', url: `https://playg3.external247services.com/live/${gmid}`, type: 'iframe' }
-          ]
+          streamUrl: null,
+          scoreboardUrl: `/api/sports/scorecard/${gmid}`,
+          message: err.message,
+          sources: []
         });
       }
     }
