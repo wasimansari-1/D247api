@@ -1059,14 +1059,25 @@ class SportsResultService {
 
       if (ov.cumulativeRuns !== undefined && ov.cumulativeRuns !== null) {
         const key = `${inn}:${ovNum}`;
+        const prevOv = rec.oversCompleted[key];
+        const nextCum = Number(ov.cumulativeRuns);
+        const nextWkt = Number(ov.cumulativeWickets ?? 0);
+        const nextOverRuns = ov.runs !== undefined && ov.runs !== null ? Number(ov.runs) : null;
+        const nowMs = Date.now();
+        const unchanged =
+          prevOv &&
+          prevOv.cumulativeRuns === nextCum &&
+          prevOv.overRuns === nextOverRuns;
         rec.oversCompleted[key] = {
           inningsNumber: inn,
           overNumber: ovNum,
-          cumulativeRuns: Number(ov.cumulativeRuns),
-          cumulativeWickets: Number(ov.cumulativeWickets ?? 0),
-          overRuns: ov.runs !== undefined && ov.runs !== null ? Number(ov.runs) : null,
-          team: ovTeamInfo.teamName || "",
-          teamCode: ovTeamInfo.teamCode || "",
+          cumulativeRuns: nextCum,
+          cumulativeWickets: nextWkt,
+          overRuns: nextOverRuns,
+          team: ovTeamInfo.teamName || prevOv?.team || "",
+          teamCode: ovTeamInfo.teamCode || prevOv?.teamCode || "",
+          firstSeenAtMs: prevOv?.firstSeenAtMs || nowMs,
+          lastChangedAtMs: unchanged ? prevOv.lastChangedAtMs : nowMs,
         };
       }
 
@@ -1354,20 +1365,66 @@ class SportsResultService {
     return null;
   }
 
+  _isOverStable(rec, innNum, ovNum, ovData) {
+    if (!ovData) return false;
+    if (rec.matchStatus === "COMPLETED" || rec.matchStatus === "ABANDONED") return true;
+    if (rec.inningsTeams?.[innNum]?.completed) return true;
+    // Next over has already been recorded -> this over is locked by upstream
+    if (rec.oversCompleted?.[`${innNum}:${ovNum + 1}`]) return true;
+    const sumInn = Number(rec.scoreSummary?.inningsNumber || 0);
+    const sumOv = parseFloat(rec.scoreSummary?.overs || 0);
+    if (sumInn > innNum || (sumInn === innNum && sumOv > ovNum)) return true;
+    // Require 4s stability window when no subsequent over has arrived yet
+    if (ovData.lastChangedAtMs && Date.now() - ovData.lastChangedAtMs >= 4000) return true;
+    if (!ovData.lastChangedAtMs) return true;
+    return false;
+  }
+
+  _applyDeclaredValue(mkt, nextResult, extras, nowIso) {
+    const nextStr = String(nextResult);
+    const hasPrev = mkt.result !== null && mkt.result !== undefined && mkt.status === "DECLARED";
+    if (hasPrev && String(mkt.result) === nextStr) {
+      return false;
+    }
+    if (hasPrev && String(mkt.result) !== nextStr) {
+      mkt.previousResult = String(mkt.result);
+      mkt.correctedAt = nowIso;
+      mkt.correctionReason = "scorecard_adjusted";
+      mkt.revision = (Number(mkt.revision) || 1) + 1;
+    } else if (!mkt.revision) {
+      mkt.revision = 1;
+    }
+    mkt.status = "DECLARED";
+    mkt.result = nextStr;
+    if (extras.resultSid !== undefined) mkt.resultSid = extras.resultSid;
+    if (extras.numericScore !== undefined) mkt.numericScore = extras.numericScore;
+    if (extras.dismissalType !== undefined) mkt.dismissalType = extras.dismissalType;
+    mkt.declaredAt = hasPrev ? mkt.declaredAt || nowIso : nowIso;
+    mkt.source = "scorecard";
+    mkt.evalVersion = EVAL_VERSION;
+    return true;
+  }
+
   evaluateMarketsAgainstScorecard(rec) {
     const nowIso = new Date().toISOString();
     for (const mkt of Object.values(rec.markets)) {
-      if (
-        mkt.result &&
-        mkt.source === "scorecard" &&
-        mkt.evalVersion === EVAL_VERSION
-      ) {
-        continue;
-      }
-
       const rawLower = rawClean(mkt.mname);
       const nameLower = normText(mkt.mname);
       const gtype = mkt.gtype;
+      const alreadyDeclared = Boolean(
+        mkt.result &&
+        mkt.source === "scorecard" &&
+        mkt.evalVersion === EVAL_VERSION
+      );
+
+      // Re-evaluate over / innings / winner markets even if already declared to publish corrections (C1 fix).
+      // Other market types skip once declared.
+      const isOverCorrectable =
+        /(?<![.\d-])(\d+)\s*overs?\b/i.test(rawLower) &&
+        !/\bw(?:ic)?k(?:e)?t\b/i.test(rawLower);
+      if (alreadyDeclared && !isOverCorrectable) {
+        continue;
+      }
 
       // 1. MATCH_ODDS / Bookmaker / Bookmaker 2 winner
       if (
@@ -1606,33 +1663,27 @@ class SportsResultService {
               continue;
             }
 
+            // Wait for stability window on first declaration; allow immediate correction if already declared
+            if (!mkt.result && !this._isOverStable(rec, innNum, ovNum, ovData)) {
+              continue;
+            }
+
             if (gtype === "oddeven" || /\bodd\s*even\b/i.test(rawLower)) {
-              mkt.status = "DECLARED";
-              mkt.result = val % 2 === 0 ? "EVEN" : "ODD";
-              mkt.numericScore = val;
-              mkt.declaredAt = nowIso;
-              mkt.source = "scorecard";
-              mkt.evalVersion = EVAL_VERSION;
+              this._applyDeclaredValue(mkt, val % 2 === 0 ? "EVEN" : "ODD", { numericScore: val }, nowIso);
             } else if (gtype === "cricketcasino") {
               const digit = ((val % 10) + 10) % 10;
               const targetLabel = `${digit} Number`;
               const matchedDigitRunner = (mkt.runners || []).find(
                 (r) => normText(r.nat) === normText(targetLabel),
               );
-              mkt.status = "DECLARED";
-              mkt.result = matchedDigitRunner ? matchedDigitRunner.nat : targetLabel;
-              mkt.resultSid = matchedDigitRunner?.sid || null;
-              mkt.numericScore = val;
-              mkt.declaredAt = nowIso;
-              mkt.source = "scorecard";
-              mkt.evalVersion = EVAL_VERSION;
+              this._applyDeclaredValue(
+                mkt,
+                matchedDigitRunner ? matchedDigitRunner.nat : targetLabel,
+                { resultSid: matchedDigitRunner?.sid || null, numericScore: val },
+                nowIso,
+              );
             } else {
-              mkt.status = "DECLARED";
-              mkt.result = String(val);
-              mkt.numericScore = val;
-              mkt.declaredAt = nowIso;
-              mkt.source = "scorecard";
-              mkt.evalVersion = EVAL_VERSION;
+              this._applyDeclaredValue(mkt, String(val), { numericScore: val }, nowIso);
             }
           }
         }
@@ -1855,24 +1906,47 @@ class SportsResultService {
         dismissalType: m.dismissalType || null,
         source: m.source || "tracked",
         declaredAt: m.declaredAt || rec.updatedAt,
+        revision: m.revision || 1,
+        ...(m.previousResult !== undefined ? { previousResult: m.previousResult } : {}),
+        ...(m.correctedAt ? { correctedAt: m.correctedAt } : {}),
+        ...(m.correctionReason ? { correctionReason: m.correctionReason } : {}),
       }));
 
+    const isEnded = ["COMPLETED", "ABANDONED", "TIED", "DRAW"].includes(rec.matchStatus);
     const activeOrPendingMarkets = allMarkets
       .filter((m) => !m.result)
-      .map((m) => ({
-        mid: m.mid,
-        sid: m.sid || null,
-        marketName: m.mname,
-        parentMarket: m.parentMarket || null,
-        gtype: m.gtype,
-        status: m.status,
-        runners: (m.runners || []).map((r) => ({
-          sid: r.sid,
-          name: r.nat,
-          back: r.back,
-          lay: r.lay,
-        })),
-      }));
+      .map((m) => {
+        const lowerName = rawClean(m.mname);
+        const isUnsupportedProp =
+          isEnded &&
+          (/\bbhav\b/i.test(lowerName) ||
+            /\b(?:boundaries|boundary|four|fours|six|sixes|ball|balls|dot|dots|wide|wides|noball|no ball|extra|extras|duck|partnership|pship|maiden|hattrick)\b/i.test(lowerName) ||
+            /\d+\.\d+\s*overs?\b/i.test(lowerName) ||
+            /\d+\s*[-–]\s*\d+\s*overs?\b|\d+\s+to\s+\d+\s*overs?\b/i.test(lowerName));
+        return {
+          mid: m.mid,
+          sid: m.sid || null,
+          marketName: m.mname,
+          parentMarket: m.parentMarket || null,
+          gtype: m.gtype,
+          status: m.status,
+          ...(isUnsupportedProp ? { settlementStatus: "UNSUPPORTED_BY_SCORECARD" } : {}),
+          runners: (m.runners || []).map((r) => ({
+            sid: r.sid,
+            name: r.nat,
+            back: r.back,
+            lay: r.lay,
+          })),
+        };
+      });
+
+    const topLevelResult =
+      rec.winner ||
+      (rec.matchStatus === "DRAW"
+        ? "The Draw"
+        : rec.matchStatus === "ABANDONED"
+          ? "NO_RESULT"
+          : null);
 
     return {
       gmid: rec.gmid,
@@ -1881,6 +1955,7 @@ class SportsResultService {
       competition: rec.competition,
       matchStatus: rec.matchStatus,
       winner: rec.winner,
+      result: topLevelResult,
       resultText: rec.resultText,
       toss: rec.toss,
       scoreSummary: rec.scoreSummary,
@@ -2321,6 +2396,36 @@ class SportsResultService {
       );
     }
     return formatted.slice(0, Math.min(Number(limit) || 100, 300));
+  }
+
+  getAllResultsPaginated({ etid, gmid, status, page = 1, limit = 50 } = {}) {
+    let list = Array.from(this.matches.values());
+    if (etid) list = list.filter((m) => Number(m.etid) === Number(etid));
+    if (gmid) list = list.filter((m) => String(m.gmid) === String(gmid));
+
+    let formatted = list
+      .sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0))
+      .map((r) => this.formatMatchOutput(r));
+
+    if (status === "declared") {
+      formatted = formatted.filter(
+        (m) => m.declaredMarkets.length > 0 || m.winner,
+      );
+    }
+    const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 200));
+    const safePage = Math.max(1, Number(page) || 1);
+    const total = formatted.length;
+    const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+    const start = (safePage - 1) * safeLimit;
+    const data = formatted.slice(start, start + safeLimit);
+    return {
+      total,
+      page: safePage,
+      limit: safeLimit,
+      totalPages,
+      hasMore: safePage < totalPages,
+      data,
+    };
   }
 
   /**

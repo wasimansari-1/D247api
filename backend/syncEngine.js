@@ -2062,17 +2062,21 @@ class D247SyncEngine {
     }
 
     if (allEvents.length > 0) {
-      this.inPlayEvents = allEvents;
+      // M1 fix: strip dummy test events ("TESTING B", "TESTING C", "TESTING D")
+      const cleanEvents = allEvents.filter(
+        (ev) => !/^testing(?:\s+[a-z0-9_-]+)?$/i.test(String(ev?.eventName || "").trim()),
+      );
+      this.inPlayEvents = cleanEvents;
       const jsonBuf = Buffer.from(
         JSON.stringify({
           success: true,
-          total: allEvents.length,
-          data: allEvents,
+          total: cleanEvents.length,
+          data: cleanEvents,
         }),
       );
       this.inPlayJsonBuffer = jsonBuf;
       this.inPlayGzipBuffer = zlib.gzipSync(jsonBuf);
-      cacheService.set("events:inplay", allEvents, 30).catch(() => {});
+      cacheService.set("events:inplay", cleanEvents, 30).catch(() => {});
       this.io?.emit("events_list_update", this.inPlayEvents);
     }
     } finally {
@@ -2242,14 +2246,35 @@ class D247SyncEngine {
   formatGameData(gmid, etid, rawData) {
     if (!rawData || !Array.isArray(rawData)) return null;
 
-    const eventMeta = this.inPlayEvents.find(
+    const srRec = sportsResultService.matches.get(String(gmid));
+    const foundEvent = this.inPlayEvents.find(
       (e) => String(e.gmid) === String(gmid),
-    ) || {
+    );
+    const eventMeta = foundEvent || {
       gmid,
-      etid: etid || 4,
-      eventName: "Live Match",
-      competition: "Exchange",
+      etid: srRec?.etid || etid || 4,
+      eventName:
+        (srRec?.eventName && !/^match\s+\d+$/i.test(srRec.eventName) ? srRec.eventName : "") ||
+        rawData[0]?.ename ||
+        "",
+      competition:
+        srRec?.competition ||
+        rawData[0]?.cname ||
+        "",
     };
+
+    const sanitizeRemark = (txt) => {
+      const s = String(txt || "").trim();
+      if (!s) return "";
+      if (/advance betting|our exchange|super cup final|haar jeet|matka|whatsapp|telegram|join now/i.test(s)) {
+        return "";
+      }
+      return s;
+    };
+
+    const matchIsEnded = Boolean(
+      srRec && ["COMPLETED", "ABANDONED", "TIED", "DRAW"].includes(srRec.matchStatus),
+    );
 
     const markets = [];
     let extractedScoreboard = null;
@@ -2282,6 +2307,7 @@ class D247SyncEngine {
 
           const fStatusUpper = String(f.gstatus || "").trim().toUpperCase();
           const isSuspended =
+            matchIsEnded ||
             Number(m.gscode) === 0 ||
             Number(f.gscode) === 0 ||
             ["SUSPENDED", "BALL RUNNING", "CLOSED"].includes(fStatusUpper) ||
@@ -2313,7 +2339,7 @@ class D247SyncEngine {
             min: m.min ?? 0,
             max: m.max ?? 0,
             maxb: m.maxb ?? 0,
-            rem: m.rem || "",
+            rem: sanitizeRemark(m.rem),
             fancyList,
           });
         }
@@ -2332,6 +2358,7 @@ class D247SyncEngine {
 
           const fStatusUpper = String(f.gstatus || "").trim().toUpperCase();
           const isSuspended =
+            matchIsEnded ||
             Number(m.gscode) === 0 ||
             Number(f.gscode) === 0 ||
             ["SUSPENDED", "BALL RUNNING", "CLOSED"].includes(fStatusUpper) ||
@@ -2348,7 +2375,7 @@ class D247SyncEngine {
             min: f.min ?? m.min ?? 0,
             max: f.max ?? m.max ?? 0,
             maxb: f.maxb ?? m.maxb ?? 0,
-            rem: f.rem || "",
+            rem: sanitizeRemark(f.rem),
           });
         }
 
@@ -2358,11 +2385,11 @@ class D247SyncEngine {
             marketName: m.mname || "Fancy1",
             marketType: "fancy1",
             gtype: m.gtype || "fancy1",
-            status: m.status,
+            status: matchIsEnded ? "SUSPENDED" : m.status,
             min: m.min ?? 0,
             max: m.max ?? 0,
             maxb: m.maxb ?? 0,
-            rem: m.rem || "",
+            rem: sanitizeRemark(m.rem),
             fancy1List,
             fancyList: fancy1List,
           });
@@ -2439,6 +2466,7 @@ class D247SyncEngine {
             }
 
             const isSuspended =
+              matchIsEnded ||
               isExplicitlySuspended ||
               (bestBack.price === 0 && bestLay.price === 0);
 
@@ -2466,11 +2494,11 @@ class D247SyncEngine {
           marketName: m.mname || "Match Odds",
           marketType: m.mname === "MATCH_ODDS" ? "match_odds" : "normal",
           gtype: m.gtype || "",
-          status: Number(m.gscode) === 1 && hasActiveRunner ? "OPEN" : m.status,
+          status: matchIsEnded ? "SUSPENDED" : (Number(m.gscode) === 1 && hasActiveRunner ? "OPEN" : m.status),
           min: m.min ?? 0,
           max: m.max ?? 0,
           maxb: m.maxb ?? 0,
-          rem: m.rem || "",
+          rem: sanitizeRemark(m.rem),
           runners,
         });
       }
@@ -2492,6 +2520,18 @@ class D247SyncEngine {
         gmid,
         scard: 2,
         embedUrl: `https://dzfytm4o128av.cloudfront.net/embed/${gmid}?theme=dark`,
+        ...(srRec?.scoreSummary ? { summary: srRec.scoreSummary } : {}),
+        ...(srRec?.winner ? { winner: srRec.winner } : {}),
+        ...(srRec?.resultText ? { resultText: srRec.resultText } : {}),
+      };
+    } else if (!isSpecialGame && srRec && (srRec.scoreSummary || srRec.winner)) {
+      extractedScoreboard = {
+        gmid,
+        scard: Number(scardVal) || 0,
+        summary: srRec.scoreSummary || null,
+        winner: srRec.winner || null,
+        resultText: srRec.resultText || null,
+        inningsTeams: Object.values(srRec.inningsTeams || {}),
       };
     } else {
       extractedScoreboard = null;
@@ -2502,8 +2542,8 @@ class D247SyncEngine {
       etid: eventMeta.etid,
       eventName: eventMeta.eventName,
       competition: eventMeta.competition,
-      status: "IN_PLAY",
-      remark: rawData[0]?.rem || eventMeta.remark || "",
+      status: matchIsEnded ? srRec.matchStatus : "IN_PLAY",
+      remark: sanitizeRemark(rawData[0]?.rem || eventMeta.remark || ""),
       scoreboard: extractedScoreboard,
       streamUrl: `/api/sports/${gmid}/stream`,
       markets,

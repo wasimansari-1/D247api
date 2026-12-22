@@ -101,31 +101,74 @@ module.exports = function(syncEngine) {
     }
   );
 
-  // Get Live Match Scorecard
+  // Get Live Match Scorecard (H1 fix: backed by live sportsResultService scorecard)
   router.get(
     ['/:etid/:gmid/scorecard', '/scorecard/:gmid'],
     masterGuard.guardMiddleware("sportsApi"),
     async (req, res) => {
-    const gmid = req.params.gmid;
-    const match = syncEngine.inPlayEvents.find(e => String(e.gmid) === String(gmid));
-    const cached = syncEngine.matchCache.get(gmid);
+      const gmid = String(req.params.gmid);
+      const match = syncEngine.inPlayEvents.find(e => String(e.gmid) === gmid);
+      const cached = syncEngine.matchCache.get(gmid);
+      const etid = Number(req.params.etid || req.query.etid || match?.etid || 4);
 
-    const scorecard = (cached && cached.scoreboard) || {
-      battingTeam: match?.eventName?.split(' v ')[0] || 'Batting Team',
-      bowlingTeam: match?.eventName?.split(' v ')[1] || 'Bowling Team',
-      runs: 0,
-      wickets: 0,
-      overs: '0.0',
-      currentOver: [],
-      target: 'N/A'
-    };
+      try {
+        const sr = await sportsResultService.getMatchResults(gmid, etid, {
+          refresh: req.query.refresh !== 'false',
+          meta: match || {},
+        });
+        if (sr && (sr.scoreSummary || (sr.inningsTeams && sr.inningsTeams.length > 0) || sr.winner)) {
+          const teams = (sr.inningsTeams || []).map((t) => t.teamName).filter(Boolean);
+          const battingTeam = sr.scoreSummary?.battingTeam || teams[teams.length - 1] || match?.eventName?.split(/\s+v\s+/i)[0] || '';
+          const bowlingTeam = teams.find((t) => t !== battingTeam) || match?.eventName?.split(/\s+v\s+/i)[1] || '';
+          return res.json({
+            success: true,
+            gmid,
+            data: {
+              eventName: sr.eventName,
+              matchStatus: sr.matchStatus,
+              battingTeam,
+              bowlingTeam,
+              runs: sr.scoreSummary?.runs ?? 0,
+              wickets: sr.scoreSummary?.wickets ?? 0,
+              overs: sr.scoreSummary?.overs ?? '0.0',
+              runRate: sr.scoreSummary?.runRate ?? null,
+              target: sr.scoreSummary?.target ?? null,
+              toss: sr.toss || null,
+              winner: sr.winner || null,
+              resultText: sr.resultText || null,
+              inningsTeams: sr.inningsTeams || [],
+              oversCompleted: sr.oversCompleted || [],
+              fallOfWickets: sr.fallOfWickets || [],
+              updatedAt: sr.updatedAt,
+            }
+          });
+        }
+      } catch (err) {}
 
-    res.json({
-      success: true,
-      gmid,
-      data: scorecard
-    });
-  });
+      if (cached && cached.scoreboard) {
+        return res.json({ success: true, gmid, data: cached.scoreboard });
+      }
+
+      if (!match && !cached) {
+        return res.status(404).json({ success: false, message: 'Scorecard not found' });
+      }
+
+      return res.json({
+        success: true,
+        gmid,
+        data: {
+          eventName: match?.eventName || cached?.eventName || '',
+          battingTeam: match?.eventName?.split(/\s+v\s+/i)[0] || '',
+          bowlingTeam: match?.eventName?.split(/\s+v\s+/i)[1] || '',
+          runs: 0,
+          wickets: 0,
+          overs: '0.0',
+          currentOver: [],
+          target: null,
+        }
+      });
+    }
+  );
 
   async function refreshSuperOverIfNeeded(gmid) {
     const id = String(gmid || "").toLowerCase();
@@ -146,10 +189,10 @@ module.exports = function(syncEngine) {
     );
   }
 
-  // Get Declared Sports Results across ALL matches or filtered by sport/status
+  // Get Declared Sports Results across ALL matches (M4 fix: pagination support)
   router.get('/results', masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     try {
-      const { etid, gmid, status, limit } = req.query || {};
+      const { etid, gmid, status, page = 1, limit = 50 } = req.query || {};
       if (gmid && req.query?.refresh !== 'false') {
         const strGmid = String(gmid).toLowerCase();
         if (strGmid === 'superover2' || strGmid === 'superover') {
@@ -160,14 +203,22 @@ module.exports = function(syncEngine) {
           await sportsResultService.getMatchResults(String(gmid), numEtid, { refresh: true, meta: matchMeta });
         }
       }
-      const list = sportsResultService.getAllResults({ etid, gmid, status, limit });
-      res.json({ success: true, total: list.length, data: list });
+      const paged = sportsResultService.getAllResultsPaginated({ etid, gmid, status, page, limit });
+      res.json({
+        success: true,
+        total: paged.total,
+        page: paged.page,
+        limit: paged.limit,
+        totalPages: paged.totalPages,
+        hasMore: paged.hasMore,
+        data: paged.data,
+      });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });
     }
   });
 
-  // Get All Declared & Pending Market Results for a Specific Match
+  // Get All Declared & Pending Market Results for a Specific Match (H6 fix: 404 on unknown gmid)
   router.get('/results/:gmid', masterGuard.guardMiddleware("sportsApi"), async (req, res) => {
     try {
       const gmid = String(req.params.gmid);
@@ -184,12 +235,27 @@ module.exports = function(syncEngine) {
         const out = await sportsResultService.getMatchResults(lowerGmid, 4, { refresh: false });
         return res.json({ success: true, gmid: lowerGmid, data: out });
       }
-      const matchMeta = syncEngine.inPlayEvents.find((e) => String(e.gmid) === gmid) || {};
-      const numEtid = Number(req.query.etid || matchMeta.etid || 4);
+      const existedBefore = sportsResultService.matches.has(gmid);
+      const matchMeta = syncEngine.inPlayEvents.find((e) => String(e.gmid) === gmid) || null;
+      const numEtid = Number(req.query.etid || matchMeta?.etid || 4);
       const result = await sportsResultService.getMatchResults(gmid, numEtid, {
         refresh: req.query.refresh !== 'false',
-        meta: matchMeta,
+        meta: matchMeta || {},
       });
+      const isEmptyFake =
+        !existedBefore &&
+        !matchMeta &&
+        result &&
+        result.eventName === `Match ${gmid}` &&
+        !result.winner &&
+        !result.scoreSummary &&
+        (!result.declaredMarkets || result.declaredMarkets.length === 0) &&
+        (!result.pendingMarkets || result.pendingMarkets.length === 0) &&
+        (!result.inningsTeams || result.inningsTeams.length === 0);
+      if (isEmptyFake) {
+        sportsResultService.matches.delete(gmid);
+        return res.status(404).json({ success: false, message: "Match not found" });
+      }
       res.json({ success: true, gmid, data: result });
     } catch (err) {
       res.status(500).json({ success: false, message: err.message });

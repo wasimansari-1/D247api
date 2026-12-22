@@ -80,12 +80,33 @@ module.exports = function (syncEngine) {
     res.status(404).send("Image not found");
   });
 
+  function isKnownCasinoSlug(slug) {
+    const s = String(slug || "").toLowerCase().trim();
+    if (!s) return false;
+    const slugMap = syncEngine.constructor?.CASINO_SLUG_MAP || {};
+    if (slugMap[s]) return true;
+    const tables = syncEngine.casinoTables || [];
+    if (tables.some((t) => String(t.slug || "").toLowerCase() === s)) return true;
+    const staticTables = syncEngine.constructor?.EXACT_77_CASINO_TABLES || [];
+    if (staticTables.some((t) => String(t.slug || "").toLowerCase() === s)) return true;
+    return [
+      "goal2", "worli3", "mogambo", "ballbyball", "teenholdem",
+      "teen20v1", "teen62", "teen32", "teen33", "teen41", "teen42",
+      "teen20b", "teen20c", "ab4", "ab150", "lucky5", "lucky6",
+      "roulette11", "roulette12", "roulette13", "ourroullete",
+      "superover", "superover2", "superover3", "cricketv3", "cmatch20", "cmeter1",
+    ].includes(s);
+  }
+
   // Get Live Round Data (Real Cards, Real Countdown Timer, Real Odds) from Diamond Online
   router.get(
     "/round/:gameType",
     masterGuard.guardMiddleware("casinoApi"),
     async (req, res) => {
       const gameType = req.params.gameType;
+      if (!isKnownCasinoSlug(gameType)) {
+        return res.status(404).json({ success: false, msg: `Unknown casino table: ${gameType}` });
+      }
       try {
         const liveRound = await syncEngine.fetchLiveCasinoRound(gameType);
         if (liveRound) {
@@ -97,9 +118,9 @@ module.exports = function (syncEngine) {
           err.message,
         );
       }
-      res.status(500).json({
+      res.status(404).json({
         success: false,
-        msg: "Failed to fetch live casino data from Diamond",
+        msg: `No live round data available for ${gameType}`,
       });
     },
   );
@@ -110,6 +131,9 @@ module.exports = function (syncEngine) {
     masterGuard.guardMiddleware("casinoApi"),
     async (req, res) => {
       const gameType = req.params.gameType;
+      if (!isKnownCasinoSlug(gameType)) {
+        return res.status(404).json({ success: false, msg: `Unknown casino table: ${gameType}` });
+      }
       try {
         const results = await syncEngine.fetchCasinoRecentResults(gameType);
         return res.json({
@@ -125,21 +149,69 @@ module.exports = function (syncEngine) {
         );
       }
       res
-        .status(500)
+        .status(502)
         .json({ success: false, msg: "Failed to fetch recent results" });
     },
   );
 
-  // Get Authentic Round Detail Popup data directly from Diamond Online (/accstatepopup)
+  // Get Authentic Round Detail Popup data (H4 fix: /casinoresults + lastresults fallback for goal2, mogambo, ballbyball, worli3)
   router.get(
     "/round-detail/:gameType/:mid",
     masterGuard.guardMiddleware("casinoApi"),
     async (req, res) => {
       const { gameType, mid } = req.params;
+      if (!isKnownCasinoSlug(gameType)) {
+        return res.status(404).json({ success: false, msg: `Unknown casino table: ${gameType}` });
+      }
+      const slug = (syncEngine.constructor?.CASINO_SLUG_MAP?.[gameType.toLowerCase()] || gameType).toLowerCase();
       try {
         const data = await syncEngine.fetchCasinoRoundDetail(gameType, mid);
         if (data) {
           return res.json({ success: true, data });
+        }
+
+        // Fallback 1: Daily /casinoresults archive (covers goal2, mogambo, worli3)
+        const todayIst = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+        const cr = await syncEngine.executeUpstream("/casinoresults", { gtype: slug, type: slug, date: todayIst }, false, 3000);
+        const crList = Array.isArray(cr?.data) ? cr.data : [];
+        const crHit = crList.find((r) => String(r?.mid) === String(mid));
+        if (crHit && crHit.nat) {
+          return res.json({
+            success: true,
+            source: "casinoresults",
+            data: {
+              rid: String(mid),
+              mid: String(mid),
+              ename: slug,
+              nat: String(crHit.nat),
+              winnat: String(crHit.nat),
+              rdesc: String(crHit.nat),
+              card: "",
+              win: "",
+            },
+          });
+        }
+
+        // Fallback 2: /casino/lastresults (covers ballbyball)
+        const lr = await syncEngine.fetchCasinoRecentResults(gameType);
+        const lrHit = (lr || []).find((r) => String(r?.mid) === String(mid));
+        if (lrHit) {
+          const bbbMap = { "1": "0 Run", "2": "1 Run", "3": "2 Run", "4": "3 Run", "5": "4 Run", "6": "6 Run", "17": "Boundary", "18": "Wicket", "19": "Extra Runs" };
+          const label = slug === "ballbyball" ? (bbbMap[String(lrHit.win)] || String(lrHit.win)) : String(lrHit.win ?? "");
+          return res.json({
+            success: true,
+            source: "lastresults",
+            data: {
+              rid: String(mid),
+              mid: String(mid),
+              ename: slug,
+              nat: label,
+              winnat: label,
+              rdesc: label,
+              card: "",
+              win: String(lrHit.win ?? ""),
+            },
+          });
         }
       } catch (err) {
         console.error(
@@ -148,8 +220,8 @@ module.exports = function (syncEngine) {
         );
       }
       res
-        .status(500)
-        .json({ success: false, msg: "Failed to fetch round detail" });
+        .status(404)
+        .json({ success: false, msg: "Round detail not found" });
     },
   );
 
