@@ -1369,78 +1369,7 @@ class D247SyncEngine {
   }
 
   /**
-   * Pluggable Sports TV Adapter (Authorized B2B Provider -> Diamond /gettv -> Clean Unavailable State)
-   * Configure via .env without code changes:
-   *   SPORTS_TV_PROVIDER_URL=https://your-provider.com/tv/{gmid}?etid={etid}&ip={ip}
-   *   SPORTS_TV_API_KEY=your_authorized_api_key
-   *   SPORTS_TV_TIMEOUT_MS=4000
-   */
-  async _fetchAuthorizedSportsTvProvider(gmid, etid, cleanIp) {
-    const template = String(process.env.SPORTS_TV_PROVIDER_URL || "").trim();
-    if (!template) return null;
-
-    const url = template.includes("{gmid}")
-      ? template
-          .replace(/\{gmid\}/g, encodeURIComponent(String(gmid)))
-          .replace(/\{etid\}/g, encodeURIComponent(String(etid)))
-          .replace(/\{ip\}/g, encodeURIComponent(String(cleanIp)))
-      : `${template.replace(/\/$/, "")}/${encodeURIComponent(String(gmid))}?etid=${encodeURIComponent(String(etid))}&ip=${encodeURIComponent(String(cleanIp))}`;
-
-    const apiKey = String(process.env.SPORTS_TV_API_KEY || "").trim();
-    const timeout = Number(process.env.SPORTS_TV_TIMEOUT_MS || 4000);
-    const headers = {
-      Accept: "application/json",
-      "User-Agent": "D247-SportsTV-Adapter/1.0",
-    };
-    if (apiKey) {
-      headers["x-api-key"] = apiKey;
-      headers["Authorization"] = `Bearer ${apiKey}`;
-    }
-
-    const res = await axios.get(url, {
-      headers,
-      timeout,
-      validateStatus: () => true,
-    });
-    if (res.status < 200 || res.status >= 300 || !res.data) return null;
-
-    const body = res.data;
-    const candidate =
-      (typeof body === "string" && /^https?:\/\//i.test(body.trim()) ? body.trim() : "") ||
-      body.streamUrl ||
-      body.url ||
-      body.hlsUrl ||
-      body.iframeUrl ||
-      body.data?.streamUrl ||
-      body.data?.url ||
-      body.data?.hlsUrl ||
-      body.data?.iframeUrl ||
-      "";
-    if (!candidate) return null;
-
-    const lower = String(candidate).toLowerCase();
-    const type = lower.includes(".m3u8")
-      ? "hls"
-      : lower.startsWith("wss://") || lower.startsWith("ws://")
-        ? "ws"
-        : "iframe";
-
-    return {
-      available: true,
-      provider: "authorized_b2b",
-      streamUrl: candidate,
-      sources: [
-        {
-          name: "Authorized Sports TV",
-          url: candidate,
-          type,
-        },
-      ],
-    };
-  }
-
-  /**
-   * Get Live TV Stream for Sports Match via Pluggable Adapter
+   * Get Live TV Stream for Sports Match directly from Diamond Online (/gettv)
    */
   async getSportsTvUrl(gmid, etid = 4, ip = "191.215.48.170") {
     const cleanIp = this.sanitizeIpv4(ip);
@@ -1462,18 +1391,6 @@ class D247SyncEngine {
       return cachedTv.data;
     }
 
-    // 1. Primary: Authorized B2B Sports TV Provider configured in .env
-    try {
-      const b2b = await this._fetchAuthorizedSportsTvProvider(gmid, etid, cleanIp);
-      if (b2b && b2b.streamUrl) {
-        this.sportsTvCache.set(cacheKey, { data: b2b, fetchedAt: Date.now() });
-        return b2b;
-      }
-    } catch (err) {
-      console.error(`Error in B2B Sports TV provider(${gmid}):`, err.message);
-    }
-
-    // 2. Secondary: Diamond /gettv (works when real Diamond ID session is configured)
     try {
       const res = await this.executeUpstream("/gettv", {
         gmid: parseInt(gmid) || gmid,
@@ -1481,17 +1398,19 @@ class D247SyncEngine {
         cid: 1,
       });
 
-      const tvUrl = res?.data?.url ? String(res.data.url).trim() : "";
-      if (tvUrl && !/^https?:\/\/[^/]+\/.*:/.test(tvUrl)) {
+      if (res && res.data && res.data.url) {
         const result = {
-          available: true,
-          provider: "diamond",
-          streamUrl: tvUrl,
+          streamUrl: res.data.url,
           sources: [
             {
               name: "Diamond Live TV (Official)",
-              url: tvUrl,
-              type: tvUrl.toLowerCase().includes(".m3u8") ? "hls" : "iframe",
+              url: res.data.url,
+              type: "iframe",
+            },
+            {
+              name: "D247 Relay Player",
+              url: `/api/casino/player/${gmid}`,
+              type: "iframe",
             },
           ],
         };
@@ -1502,14 +1421,15 @@ class D247SyncEngine {
       console.error(`Error in getSportsTvUrl(${gmid}):`, err.message);
     }
 
-    // 3. Clean unavailable response (never return broken casino player URL for sports gmid)
     return {
-      available: false,
-      provider: null,
-      streamUrl: null,
-      scoreboardUrl: `/api/sports/scorecard/${gmid}`,
-      message: "No authorized Sports TV stream provider configured for this match.",
-      sources: [],
+      streamUrl: `/api/casino/player/${gmid}`,
+      sources: [
+        {
+          name: "D247 Live Stream",
+          url: `/api/casino/player/${gmid}`,
+          type: "iframe",
+        },
+      ],
     };
   }
 
