@@ -1384,6 +1384,10 @@ class SportsResultService {
     const nextStr = String(nextResult);
     const hasPrev = mkt.result !== null && mkt.result !== undefined && mkt.status === "DECLARED";
     if (hasPrev && String(mkt.result) === nextStr) {
+      if (extras.numericScore !== undefined && mkt.numericScore !== extras.numericScore) {
+        mkt.numericScore = extras.numericScore;
+        return true;
+      }
       return false;
     }
     if (hasPrev && String(mkt.result) !== nextStr) {
@@ -1422,7 +1426,13 @@ class SportsResultService {
       const isOverCorrectable =
         /(?<![.\d-])(\d+)\s*overs?\b/i.test(rawLower) &&
         !/\bw(?:ic)?k(?:e)?t\b/i.test(rawLower);
-      if (alreadyDeclared && !isOverCorrectable) {
+      const isFullInnCorrectable =
+        /\b\d+(?:st|nd|rd|th)?\s*inn(?:ings?)?\b/i.test(rawLower) &&
+        (/\blambi\b/i.test(rawLower) ||
+          /\bodd\s*even\b/i.test(rawLower) ||
+          /\bruns?\s*line\b/i.test(rawLower) ||
+          /\bruns?\b/i.test(rawLower));
+      if (alreadyDeclared && !isOverCorrectable && !isFullInnCorrectable) {
         continue;
       }
 
@@ -1658,7 +1668,27 @@ class SportsResultService {
             }
 
             const isOnly = /\bonly\b/i.test(rawLower);
-            const val = isOnly ? ovData.overRuns : ovData.cumulativeRuns;
+            // Reconcile final completed over against authoritative inningsTotals when scorecard adjusts late (e.g. 173 -> 177)
+            const innTotal = rec.inningsTotals?.[innNum] || rec.inningsTeams?.[innNum] || null;
+            const ovMatchesFinalInn = Boolean(
+              innTotal &&
+              (innTotal.completed || rec.matchStatus === "COMPLETED") &&
+              Number.isFinite(Number(innTotal.runs)) &&
+              parseFloat(innTotal.overs) === ovNum
+            );
+            let effectiveCum = ovData.cumulativeRuns;
+            let effectiveOverRuns = ovData.overRuns;
+            if (ovMatchesFinalInn && Number(innTotal.runs) !== effectiveCum) {
+              effectiveCum = Number(innTotal.runs);
+              const prevOv = rec.oversCompleted?.[`${innNum}:${ovNum - 1}`];
+              if (prevOv && Number.isFinite(prevOv.cumulativeRuns)) {
+                effectiveOverRuns = effectiveCum - prevOv.cumulativeRuns;
+              } else if (ovNum === 1) {
+                effectiveOverRuns = effectiveCum;
+              }
+            }
+
+            const val = isOnly ? effectiveOverRuns : effectiveCum;
             if (val === null || val === undefined || !Number.isFinite(val)) {
               continue;
             }
@@ -1719,32 +1749,21 @@ class SportsResultService {
         ) {
           const val = Number(innTotal.runs);
           if (gtype === "oddeven" || /\bodd\s*even\b/i.test(rawLower)) {
-            mkt.status = "DECLARED";
-            mkt.result = val % 2 === 0 ? "EVEN" : "ODD";
-            mkt.numericScore = val;
-            mkt.declaredAt = nowIso;
-            mkt.source = "scorecard";
-            mkt.evalVersion = EVAL_VERSION;
+            this._applyDeclaredValue(mkt, val % 2 === 0 ? "EVEN" : "ODD", { numericScore: val }, nowIso);
           } else if (gtype === "cricketcasino") {
             const digit = ((val % 10) + 10) % 10;
             const targetLabel = `${digit} Number`;
             const matchedDigitRunner = (mkt.runners || []).find(
               (r) => normText(r.nat) === normText(targetLabel),
             );
-            mkt.status = "DECLARED";
-            mkt.result = matchedDigitRunner ? matchedDigitRunner.nat : targetLabel;
-            mkt.resultSid = matchedDigitRunner?.sid || null;
-            mkt.numericScore = val;
-            mkt.declaredAt = nowIso;
-            mkt.source = "scorecard";
-            mkt.evalVersion = EVAL_VERSION;
+            this._applyDeclaredValue(
+              mkt,
+              matchedDigitRunner ? matchedDigitRunner.nat : targetLabel,
+              { resultSid: matchedDigitRunner?.sid || null, numericScore: val },
+              nowIso,
+            );
           } else {
-            mkt.status = "DECLARED";
-            mkt.result = String(val);
-            mkt.numericScore = val;
-            mkt.declaredAt = nowIso;
-            mkt.source = "scorecard";
-            mkt.evalVersion = EVAL_VERSION;
+            this._applyDeclaredValue(mkt, String(val), { numericScore: val }, nowIso);
           }
         }
         continue;
